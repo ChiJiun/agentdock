@@ -84,7 +84,9 @@ pub fn run() {
             commands::policy_settings::policy_settings_save,
             commands::check_settings::checks_load,
             commands::check_settings::checks_save,
-            commands::check_settings::check_templates
+            commands::check_settings::check_templates,
+            commands::dogfood::dogfood_summary,
+            commands::dogfood::dogfood_export
         ])
         .setup(|app| {
             smoke::install(app);

@@ -64,6 +64,8 @@ fn main() {
             "checks_load",
             "checks_save",
             "check_templates",
+            "dogfood_summary",
+            "dogfood_export",
         ]));
     tauri_build::try_build(attrs).expect("tauri build script failed");
 }

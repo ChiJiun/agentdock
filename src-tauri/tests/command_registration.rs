@@ -70,6 +70,8 @@ const COMMANDS: &[&str] = &[
     "checks_load",
     "checks_save",
     "check_templates",
+    "dogfood_summary",
+    "dogfood_export",
 ];
 
 const BUILD_RS: &str = include_str!("../build.rs");

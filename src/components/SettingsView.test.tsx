@@ -9,6 +9,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import App from '../App';
 import { SettingsView, SETTINGS_SECTIONS } from './SettingsView';
 import { LanguageProvider } from '../i18n/context';
+import dogfoodFixture from '../../src-tauri/tests/fixtures/ipc/dogfood.json';
 import policyFixture from '../../src-tauri/tests/fixtures/ipc/policy_settings_view.json';
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -61,7 +62,7 @@ afterEach(() => {
 
 describe('SettingsView', () => {
   it('has the Agents section, which renders AdapterSettings, and closes on Escape', async () => {
-    expect([...SETTINGS_SECTIONS]).toEqual(['agents', 'checks', 'projects', 'approvals', 'updates']);
+    expect([...SETTINGS_SECTIONS]).toEqual(['agents', 'checks', 'projects', 'approvals', 'updates', 'dogfood']);
     desktop();
     const onClose = vi.fn();
     await mount(<LanguageProvider locale="en-US"><SettingsView onClose={onClose}/></LanguageProvider>);
@@ -89,6 +90,17 @@ describe('SettingsView', () => {
     expect(tab?.getAttribute('aria-current')).toBe('page');
     expect(dialog.querySelector('[data-policy-settings]')).not.toBeNull();
     expect(dialog.querySelectorAll('input[role="switch"]')).toHaveLength(3);
+  });
+
+  it('the Dogfood section renders DogfoodPanel', async () => {
+    desktop();
+    const base = tauri.invoke.getMockImplementation()!;
+    tauri.invoke.mockImplementation(async (command: string, args?: unknown) => (command === 'dogfood_summary' ? dogfoodFixture.view : base(command, args)));
+    await mount(<LanguageProvider locale="en-US"><SettingsView initialSection="dogfood" onClose={() => undefined}/></LanguageProvider>);
+    const dialog = container!.querySelector<HTMLElement>('[role="dialog"]')!;
+    const tab = [...dialog.querySelectorAll('nav button')].find(b => b.textContent === 'Dogfood');
+    expect(tab?.getAttribute('aria-current')).toBe('page');
+    expect(dialog.querySelectorAll('[data-dogfood-panel] [data-gate8] li')).toHaveLength(5);
   });
 
   it('the Updates section shows the current version and the auto-check switch', async () => {

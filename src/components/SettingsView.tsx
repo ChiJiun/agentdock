@@ -4,16 +4,17 @@ import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
 import { AdapterSettings } from './AdapterSettings';
 import { CheckSettings, DiscardChecksDialog, type CheckSettingsState } from './CheckSettings';
+import { DogfoodPanel } from './DogfoodPanel';
 import { PolicySettings } from './PolicySettings';
 import { ProjectsSettings } from './ProjectsSettings';
 import { UpdateSettings } from './UpdateSettings';
 import { useUpdateInstalling } from '../hooks/useUpdateInstalling';
 
 /** UI-only section ids; later packets append theirs (P6-4 'checks', P8-5a 'projects', P9-2a 'dogfood'). */
-export const SETTINGS_SECTIONS = ['agents', 'checks', 'projects', 'approvals', 'updates'] as const;
+export const SETTINGS_SECTIONS = ['agents', 'checks', 'projects', 'approvals', 'updates', 'dogfood'] as const;
 export type SettingsSection = typeof SETTINGS_SECTIONS[number];
 
-const LABELS: Record<SettingsSection, MessageKey> = { agents: 'settings.section.agents', checks: 'settings.section.checks', projects: 'settings.section.projects', approvals: 'settings.section.approvals', updates: 'settings.section.updates' };
+const LABELS: Record<SettingsSection, MessageKey> = { agents: 'settings.section.agents', checks: 'settings.section.checks', projects: 'settings.section.projects', approvals: 'settings.section.approvals', updates: 'settings.section.updates', dogfood: 'settings.section.dogfood' };
 
 const isSection = (v: string | undefined): v is SettingsSection => (SETTINGS_SECTIONS as readonly (string | undefined)[]).includes(v);
 
@@ -81,6 +82,7 @@ export function SettingsView({ initialSection, initialProjectId, onClose, onProj
           {section === 'projects' && <ProjectsSettings onChanged={onProjectsChanged}/>}
           {section === 'approvals' && <PolicySettings/>}
           {section === 'updates' && <UpdateSettings/>}
+          {section === 'dogfood' && <DogfoodPanel/>}
         </div>
       </div>
     </div>

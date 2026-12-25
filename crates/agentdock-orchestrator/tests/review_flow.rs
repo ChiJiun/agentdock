@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use agentdock_core::metrics::{decode_events, task_metrics};
 use agentdock_core::payload::session::{
     DenialLimits, DenialTrip, SessionDenialLimitReachedPayload,
 };
@@ -455,6 +456,7 @@ async fn blocking_verdict_sends_back() {
     assert_eq!(t27[0].payload["to"], "running");
     assert_eq!(t27[0].actor.kind, ActorKind::Orchestrator);
     assert!(v[0].seq < t27[0].seq, "the verdict is stored first");
+    assert_eq!(interventions(&fx, &task), 1, "only the done click");
     let prompt = of_session(&evs, &coding, "session.prompt_submitted")[1];
     assert!(t27[0].seq < prompt.seq, "persist, then prompt");
     assert_eq!(prompt.payload["origin"], "orchestrator");
@@ -472,6 +474,12 @@ async fn blocking_verdict_sends_back() {
     fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
     assert_replays(&fx.store);
+}
+
+/// The human interventions the dogfood metrics count for the task (P9-2a).
+fn interventions(fx: &Fx, task: &TaskId) -> u32 {
+    let events = decode_events(fx.task_events(task));
+    task_metrics(&events).unwrap().human_interventions
 }
 
 /// Every T27 of the task.
@@ -2368,11 +2376,13 @@ async fn send_back_hands_over_the_note_and_the_findings() {
         assert!(matches!(r, Err(TaskError::BadObjective)), "{r:?}");
     }
     assert!(t27s(&fx.task_events(&task)).is_empty());
+    let before = interventions(&fx, &task);
     fx.svc()
         .review_send_back(&task, "Use the shorter name")
         .await
         .unwrap();
     let sent = wait_repair_prompts(&fx, &task, 1).await;
+    assert_eq!(interventions(&fx, &task), before + 1, "one click");
     for want in ["Use the shorter name", "Rename it", "clearer", "SAY: ok"] {
         assert!(sent[0].contains(want), "{want:?} missing:\n{}", sent[0]);
     }
