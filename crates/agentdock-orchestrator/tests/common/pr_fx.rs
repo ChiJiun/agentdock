@@ -24,12 +24,12 @@ use agentdock_core::{
 use agentdock_integrations::github::read::PrState;
 use agentdock_integrations::github::{Gh, MAX_STDOUT};
 use agentdock_orchestrator::{
-    ApprovalService, EffectOutcome, GuardError, OperationRequest, SystemClock, TaskTestHooks,
-    UserDecision, DEFAULT_ACP_TTL,
+    ApprovalService, EffectOutcome, GuardError, OperationRequest, SystemClock, UserDecision,
+    DEFAULT_ACP_TTL,
 };
 use serde_json::{json, Value};
 
-use super::task_fx::{git_ok, Fx, LONG};
+use super::task_fx::{git_ok, Fx, Opts, LONG};
 use super::{append_to, fake_gh_bin, install_exe, task_change, ADAPTER};
 
 /// `origin`'s repository.
@@ -136,16 +136,36 @@ impl PrFx {
         }
     }
 
-    pub async fn new(tag: &str) -> PrFx {
-        // `Fx::new` moves the home directory, which `cargo build` needs.
+    /// A fixture whose services have the fake `gh`, and the directory of it.
+    async fn with_gh(tag: &str, opts: Opts) -> (Fx, PathBuf) {
+        // `Fx::with` moves the home directory, which `cargo build` needs.
         let gh_bin = fake_gh_bin();
-        let mut fx = Fx::new(tag).await;
+        let hooks = opts.hooks.clone();
+        let mut fx = Fx::with(tag, opts).await;
         let origin = format!("https://github.com/{REPO}.git");
         git_ok(&fx.src, &["remote", "add", "origin", &origin]);
         let gh_exe = install_exe(&fx.dir, &gh_bin, "gh");
         let gh = Gh::discover(Some(&gh_exe), &[]).await.unwrap();
         fx.gh = Some(gh.with_limits(LONG, MAX_STDOUT));
-        fx.svc = Some(fx.build(TaskTestHooks::default()));
+        fx.svc = Some(fx.build(hooks));
+        (fx, gh_exe.parent().unwrap().to_path_buf())
+    }
+
+    /// [`PrFx::published`] for a task of the service itself, whose implementation session is idle
+    /// after its first prompt (`SAY: ok`).
+    pub async fn published_with_agent(tag: &str, opts: Opts) -> PrFx {
+        let (fx, gh_dir) = PrFx::with_gh(tag, opts).await;
+        let (task, _) = fx.running_idle("SAY: ok").await;
+        let mut fx = PrFx::of(fx, task);
+        fx.gh_dir = gh_dir;
+        fx.running_to_pr();
+        fx.push_succeeds(&sha(1)).await;
+        fx.pr_created(12, "main").await;
+        fx
+    }
+
+    pub async fn new(tag: &str) -> PrFx {
+        let (fx, gh_dir) = PrFx::with_gh(tag, Opts::default()).await;
         let approvals = approvals(&fx);
 
         let task = TaskId::generate();
@@ -156,7 +176,7 @@ impl PrFx {
             task,
             branch: plan.branch.clone(),
             approvals,
-            gh_dir: gh_exe.parent().unwrap().to_path_buf(),
+            gh_dir,
         };
         fx.append(
             ActorKind::User,
@@ -411,7 +431,9 @@ impl PrFx {
     pub fn gh_paths(&self) -> Vec<String> {
         std::fs::read_to_string(self.gh_dir.join("fake-gh.log"))
             .unwrap_or_default()
-            .lines()
+            .split_inclusive('\n')
+            // The last call may still be writing its line.
+            .filter(|l| l.ends_with('\n'))
             .map(|l| {
                 let v: Value = serde_json::from_str(l).unwrap();
                 let argv: Vec<String> = serde_json::from_value(v["argv"].clone()).unwrap();

@@ -20,6 +20,7 @@
 //! The planner of #145 (`PhasePlanner`, `PlannedExit`) only plans PR/CI transitions; repair and
 //! stop decisions of `TaskService` never use its in-memory history.
 
+mod ci_exits;
 pub mod ci_phase;
 mod ci_watcher;
 mod denial;

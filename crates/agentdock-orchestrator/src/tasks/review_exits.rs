@@ -27,11 +27,11 @@ use super::{
 };
 use crate::publish::{commit_pushed, tested_checkpoint};
 
-/// T27 is written: what the implementation session is told, once the task lock is released.
+/// T27 or T38 is written: what the implementation session is told, once the task lock is released.
 pub(super) struct SendBack {
-    /// The `seq` of the T27.
-    round: i64,
-    body: String,
+    /// The `seq` of the T27 or T38.
+    pub(super) round: i64,
+    pub(super) body: String,
 }
 
 /// T27, always by the orchestrator (the transition table's only actor), also on the user's
@@ -51,7 +51,7 @@ fn write_send_back(
 }
 
 /// The task's latest coding session, read in the caller's transaction.
-fn coding_session(tx: &Tx<'_>, task: &TaskId) -> Result<Option<SessionId>, TaskError> {
+pub(super) fn coding_session(tx: &Tx<'_>, task: &TaskId) -> Result<Option<SessionId>, TaskError> {
     let id: Option<String> = tx
         .sql()
         .query_row(
@@ -64,17 +64,13 @@ fn coding_session(tx: &Tx<'_>, task: &TaskId) -> Result<Option<SessionId>, TaskE
     Ok(id.and_then(|id| SessionId::parse(&id).ok()))
 }
 
-/// What the T27 `round` hands over, read back from the store: the user's note as it was stored
-/// ([`write_note`], redacted) and the findings of the verdict of that stay in `review`; the
-/// suggestions only with a note, as the two writers of T27 below send them. `None`: neither is
-/// stored.
-pub(super) fn stored_send_back(
+/// The user's note of the T27 or T38 `round` ([`write_note`]), from the stay it ended.
+pub(super) fn stored_note(
     tx: &Tx<'_>,
     task: &TaskId,
     round: &RoundEvent,
 ) -> Result<Option<String>, TaskError> {
-    let note: Option<String> = tx
-        .sql()
+    tx.sql()
         .query_row(
             "SELECT (SELECT json_extract(envelope_json, '$.payload.content.text') FROM events \
              WHERE task_id = ?1 AND type = 'session.summary_recorded' \
@@ -89,7 +85,19 @@ pub(super) fn stored_send_back(
             ],
             |r| r.get(0),
         )
-        .map_err(|e| TaskError::Store(agentdock_store::Error::Sqlite(e)))?;
+        .map_err(|e| TaskError::Store(agentdock_store::Error::Sqlite(e)))
+}
+
+/// What the T27 `round` hands over, read back from the store: the user's note as it was stored
+/// ([`write_note`], redacted) and the findings of the verdict of that stay in `review`; the
+/// suggestions only with a note, as the two writers of T27 below send them. `None`: neither is
+/// stored.
+pub(super) fn stored_send_back(
+    tx: &Tx<'_>,
+    task: &TaskId,
+    round: &RoundEvent,
+) -> Result<Option<String>, TaskError> {
+    let note = stored_note(tx, task, round)?;
     let (blocking, mut suggestions) = verdict_before(tx, task, round.seq)?
         .filter(|v| v.seq > round.window_start)
         .and_then(|v| v.findings)
@@ -345,14 +353,14 @@ impl TaskService {
         }
     }
 
-    /// Hands a T27's text to the implementation session, relaunched when it is gone. Never under
+    /// Hands the text of a T27 or T38 to the implementation session, relaunched when it is gone. Never under
     /// the task lock.
     pub(super) async fn deliver_send_back(&self, task: &TaskId, back: SendBack) {
         if let Err(e) = self
             .send_to_implementation(task, TaskState::Running, back.round, &back.body)
             .await
         {
-            tracing::warn!(task_id = %task.as_str(), error = %e, "the review findings did not reach the implementation session");
+            tracing::warn!(task_id = %task.as_str(), error = %e, "the send-back did not reach the implementation session");
         }
     }
 }

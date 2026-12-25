@@ -1390,9 +1390,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The watcher takes the lock only after the T22 / T27: a session that had ended before it is
-    /// replaced by that round, one that ended after it leaves the task without an agent. T04 starts
-    /// no such round.
+    /// The watcher takes the lock only after the T22, T27 or T38: a session that had ended before
+    /// it is replaced by that round, one that ended after it leaves the task without an agent. T04
+    /// starts no such round.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_late_watcher_leaves_the_task_to_the_round_that_relaunches() {
         const FIRST_RUN: &str =
@@ -1416,6 +1416,7 @@ mod tests {
                 TaskState::Review,
                 TaskTrigger::ReviewBlockingFindings,
             ),
+            (FIRST_RUN, 52, TaskState::Ci, TaskTrigger::CiFailed),
         ] {
             for ended_first in [true, false] {
                 let (svc, store, dir) = service("late-watcher", Redactor::new(&[], &[]));

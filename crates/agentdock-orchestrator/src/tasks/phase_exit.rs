@@ -11,6 +11,7 @@ use agentdock_core::{
 };
 use agentdock_store::{TaskRow, Tx};
 
+use super::store_sink::end_ci_checks;
 use super::{
     blocking, change, lock, phase_left, run_tx, transition_with_rules, PhaseExit, TaskError,
     TaskFailureCode, TaskGuard, TaskService,
@@ -212,7 +213,8 @@ impl TaskService {
     /// 1. Flip the in-flight launch's abort; abort started operations (`Uninterruptible` before
     ///    anything is written).
     /// 2. Cancel the task's open approvals (`by` = the actor of step 3's transition).
-    /// 3. The task transition (T29 first re-checks its acknowledgement in the same transaction).
+    /// 3. The task transition (T29 first re-checks its acknowledgement in the same transaction),
+    ///    after the end of the CI checks that are still running.
     /// 4. Close the task's sessions with row H8's outcome (errors are logged, the transition
     ///    stays).
     pub(crate) async fn phase_exit_locked(
@@ -286,6 +288,7 @@ impl TaskService {
                 if let Some(wanted) = &acknowledged {
                     acknowledgement(tx, &id, wanted)?;
                 }
+                end_ci_checks(tx, &store, &id)?;
                 transition_with_rules(tx, &store, &id, payload, (actor, None), rules)
             })
         })
