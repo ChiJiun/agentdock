@@ -286,6 +286,12 @@ fn same_recorded_path(recorded: &str, plan: &Path) -> bool {
     }
 }
 
+/// Only when that is certain: an unreadable folder counts as there.
+fn worktree_deleted(row: &TaskRow) -> bool {
+    let path = row.worktree_path.as_deref().map(Path::new);
+    path.is_some_and(|p| matches!(p.try_exists(), Ok(false)))
+}
+
 fn ids_in<T>(tx: &Tx<'_>, sql: &str, task: &TaskId, parse: impl Fn(&str) -> Option<T>) -> Vec<T> {
     let Ok(mut stmt) = tx.sql().prepare(sql) else {
         return Vec::new();
@@ -549,7 +555,8 @@ impl PublishService {
     /// `operation.reconciled{finding, evidence}` (actor integration): a `git_push` with `git
     /// ls-remote` against `expected_sha`, a `pr_create` with the P7-3 lookup by head branch.
     /// Never pushes and never creates a PR. A `failed{effect: unknown}` cannot be reconciled in
-    /// the contract: `NeedsReconcile`.
+    /// the contract: `NeedsReconcile`. A cancelled task whose worktree folder was deleted is
+    /// `undeterminable`: the probe needs the folder, and nothing else could settle the operation.
     pub async fn reconcile(&self, operation: &OperationId) -> Result<Reconciliation, PublishError> {
         let (store, id) = (Arc::clone(&self.store), operation.clone());
         let (task, effect): (TaskId, Option<String>) = blocking(move || {
@@ -584,10 +591,18 @@ impl PublishService {
             _ => return Err(PublishError::NotReconcilable),
         }
         let row = self.row(&task).await?;
-        let (branch, wt) = self.worktree(&row).await?;
-        let (finding, evidence) = match op.kind {
-            OperationKind::GitPush => self.reconcile_push(&op.target, &wt, &branch).await?,
-            OperationKind::PrCreate => self.reconcile_pr_create(&op.target, &wt, &branch).await?,
+        let (finding, evidence) = match (self.worktree(&row).await, op.kind) {
+            (Err(_), _) if row.state == TaskState::Cancelled && worktree_deleted(&row) => (
+                ReconcileFinding::Undeterminable,
+                "the worktree folder of this cancelled task does not exist any more".into(),
+            ),
+            (Err(e), _) => return Err(e),
+            (Ok((branch, wt)), OperationKind::GitPush) => {
+                self.reconcile_push(&op.target, &wt, &branch).await?
+            }
+            (Ok((branch, wt)), OperationKind::PrCreate) => {
+                self.reconcile_pr_create(&op.target, &wt, &branch).await?
+            }
             _ => return Err(PublishError::NotReconcilable),
         };
         let store = Arc::clone(&self.store);

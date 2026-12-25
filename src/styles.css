@@ -1134,6 +1134,34 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible 
   justify-content:center;
   padding:0 3px
 }
+.bell-count-reply {
+  border-radius:4px
+}
+.bell-count-review {
+  background:#1b231f;
+  color:#e6b77e;
+  border-color:#e6b77e
+}
+.bell-running {
+  position:absolute;
+  right:-2px;
+  bottom:-2px;
+  width:9px;
+  height:9px;
+  border:2px solid #b0ceae;
+  border-top-color:transparent;
+  border-radius:50%;
+  animation:checks-spin 1s linear infinite
+}
+.inbox-failed,.inbox-loading {
+  margin:8px;
+  font-size:12px;
+  line-height:1.6;
+  color:#e0e7dc
+}
+h3.monitor-group-title {
+  margin:0
+}
 .monitor-panel {
   position:absolute;
   right:-50px;

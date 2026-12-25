@@ -103,7 +103,7 @@ afterEach(() => {
 
 describe('which tasks have a panel', () => {
   it('only_a_task_seen_in_pr_or_ci_reads_the_status', async () => {
-    for (const state of TASK_STATES.filter(s => s !== 'pr' && s !== 'ci' && s !== 'completed')) {
+    for (const state of TASK_STATES.filter(s => s !== 'pr' && s !== 'ci' && s !== 'completed' && s !== 'cancelled')) {
       works = new Map();
       await show(task(state, state === 'interrupted' ? { interruption: { reason: 'user_paused', phase: 'review' } } : {}));
       expect(panel(), state).toBeNull();
@@ -134,7 +134,7 @@ describe('which tasks have a panel', () => {
     startPrCommand(works, ID, { kind: 'push', family: 'publish' }, async () => { await wait.promise; return undefined; }, onChanged);
     const { sending } = works.get(ID)!;
     expect(sending).toBeDefined();
-    for (const left of [task('running'), task('cancelled'), task('interrupted', { interruption: { reason: 'user_paused', phase: 'running' } })]) {
+    for (const left of [task('running'), task('interrupted', { interruption: { reason: 'user_paused', phase: 'running' } })]) {
       notePrTasks(works, [left]);
       expect(showsPrPanel(works, left), left.state).toBe(false);
       expect(works.get(ID)?.sending, left.state).toBe(sending);
@@ -387,6 +387,65 @@ describe('unknown results', () => {
       await storeChanged();
       expect(panel(), state).toBeNull();
     }
+  });
+
+  it('a_cancelled_task_is_only_asked_about_an_unknown_outcome', async () => {
+    const evidence = 'only a closed pull request was found';
+    for (const locale of ['en-US', 'zh-TW'] as const) {
+      const l = (key: MessageKey) => t(locale, key);
+      for (const finding of RECONCILE_FINDINGS) {
+        // A window that has just started: nothing is known of the task but its state.
+        works = new Map();
+        status = outside(UNKNOWN, 'cancelled');
+        await show(task('running'), [], locale);
+        await show(task('cancelled'), [], locale);
+        const name = `${locale} ${finding}`;
+        expect(panel()!.querySelectorAll('button'), name).toHaveLength(1);
+        for (const key of ['pr.unknown.beforeResume', 'pr.unknown.beforeRetry'] as const) expect(text(), name).not.toContain(l(key));
+        handlers.operation_reconcile = () => { status = outside(PR_VIEW, 'cancelled'); return { finding, evidence }; };
+        await click(button(l('pr.check')));
+        expect(text(), name).toContain(l(finding === 'applied' ? 'pr.finding.applied' : `pr.finding.cancelled.${finding}`));
+        expect(text(), name).not.toMatch(/try again|再試|重試/);
+        expect(text().includes(evidence), name).toBe(finding === 'undeterminable');
+        expect(panel()!.querySelectorAll('button'), name).toHaveLength(0);
+      }
+    }
+  });
+
+  it('a_cancelled_task_without_an_unknown_outcome_shows_nothing', async () => {
+    const reading = deferred();
+    status = () => reading.promise;
+    await show(task('cancelled'));
+    expect(panel()).toBeNull();
+    await act(async () => reading.resolve(outside({ ...PUSHED, pull_request: PULL_REQUEST }, 'cancelled')));
+    expect(calls('task_pr_status')).not.toHaveLength(0);
+    expect(panel()).toBeNull();
+    status = () => { throw refusal('internal'); };
+    await storeChanged();
+    expect(button('Read again')).toBeDefined();
+  });
+
+  it('cancel_during_a_push_leads_to_check_result', async () => {
+    const wait = deferred();
+    handlers.task_push = () => wait.promise;
+    await show(task());
+    await click(button('Push branch'));
+    status = outside(PR_VIEW, 'cancelled');
+    await show(task('cancelled'));
+    expect(panel()).toBeNull();
+    status = outside(UNKNOWN, 'cancelled');
+    await act(async () => wait.reject(refusal('outcome_unknown')));
+    expect(button('Check result')!.disabled).toBe(false);
+    expect(button('Push branch')).toBeUndefined();
+  });
+
+  it('a_refused_check_of_a_cancelled_task_can_be_tried_again', async () => {
+    status = outside(UNKNOWN, 'cancelled');
+    handlers.operation_reconcile = () => { throw refusal('gh_not_found'); };
+    await show(task('cancelled'));
+    await click(button('Check result'));
+    expect(alertText()).not.toBe('');
+    expect(button('Check result')!.disabled).toBe(false);
   });
 
   it('each_finding_has_its_own_text_and_nothing_is_sent_again', async () => {
