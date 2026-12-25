@@ -70,7 +70,7 @@ use serde_json::Value;
 use crate::bound::{bound_within, LOCATION, TEXT, TOOL_CALL_ID};
 use crate::card_text::{self, Segment};
 use crate::lookalike::looks_like_marker;
-use crate::session_runtime::{BoxFut, PermissionContext, PermissionHandler};
+use crate::session_runtime::{BoxFut, PermissionContext, PermissionHandler, MODE_RESET_FAILED};
 
 /// Default lifetime of an ACP permission request (P4-3 §11: PR #25's 90 s expires when a person
 /// steps away; owner question 1 in `docs/tasks/README.md`).
@@ -198,6 +198,9 @@ pub struct PendingApproval {
     pub locations: Vec<Vec<Segment>>,
     /// A redaction rule replaced part of a location; like `command_redacted`.
     pub locations_redacted: bool,
+    /// ACP permissions: what the agent says about its own review ([`agent_review`]). Shown as
+    /// text and nothing else: no rule, decision or fingerprint reads it (P3-12 §1).
+    pub agent_review: Option<String>,
     /// Text of `command` or a location looks like a marker ([`crate::lookalike`]): the card warns
     /// that the agent wrote it. Never blocks approving (#176 round 2 review).
     pub marker_lookalike: bool,
@@ -227,6 +230,7 @@ impl std::fmt::Debug for PendingApproval {
             .field("command_redacted", &self.command_redacted)
             .field("locations", &self.locations.len())
             .field("locations_redacted", &self.locations_redacted)
+            .field("agent_review", &self.agent_review.is_some())
             .field("marker_lookalike", &self.marker_lookalike)
             .field("incomplete", &self.incomplete)
             .field("operation_fingerprint", &self.operation_fingerprint)
@@ -286,6 +290,7 @@ pub(crate) struct Shown {
     /// hid, without a plain hash of a secret anyone could test guesses against.
     input_mac: Sha256Hex,
     original: Revealed,
+    agent_review: Option<String>,
 }
 
 impl Shown {
@@ -354,6 +359,26 @@ impl Locations {
         }
         out
     }
+}
+
+/// Bound of [`PendingApproval::agent_review`], in characters.
+const AGENT_REVIEW: usize = 200;
+
+/// `_meta.antigravity.autoReview` of the tool call, else of the permission request: the agent's
+/// review of its own request, redacted and bounded.
+fn agent_review(tool_call: &Value, meta: Option<&Value>, redactor: &Redactor) -> Option<String> {
+    let of = |meta: Option<&Value>| {
+        meta?
+            .get("antigravity")?
+            .get("autoReview")
+            .filter(|v| !v.is_null())
+            .cloned()
+    };
+    let text = match of(tool_call.get("_meta")).or_else(|| of(meta))? {
+        Value::String(s) => redactor.redact_text(&s).value,
+        other => redactor.redact_json(&other).value.to_string(),
+    };
+    Some(bound_within(&text, AGENT_REVIEW).0)
 }
 
 /// The input as the card shows it, before redaction: the bare command, or JSON.
@@ -476,6 +501,7 @@ impl Shown {
                 command: original,
                 locations: locations.original,
             },
+            agent_review: None,
         }
     }
 }
@@ -891,6 +917,7 @@ impl Record {
             command_redacted: shown.is_some_and(Shown::command_redacted),
             locations: shown.map(|s| s.locations.clone()).unwrap_or_default(),
             locations_redacted: shown.is_some_and(Shown::locations_redacted),
+            agent_review: shown.and_then(|s| s.agent_review.clone()),
             marker_lookalike: shown.is_some_and(Shown::marker_lookalike),
             incomplete: shown.is_some_and(|s| s.incomplete),
             operation_fingerprint: self.card_fingerprint(shown),
@@ -1554,6 +1581,7 @@ fn prepare(
     session: &SessionId,
     tool_call: &Value,
     options: &[PermissionOptionView],
+    meta: Option<&Value>,
     expires_at: Option<Timestamp>,
 ) -> Result<Prepared, String> {
     let info = store
@@ -1674,6 +1702,8 @@ fn prepare(
         expires_at,
         request_kind: None,
     };
+    let mut shown = Shown::of(tool_call, redactor);
+    shown.agent_review = agent_review(tool_call, meta, redactor);
     Ok(Prepared {
         project: info.project_id,
         adapter,
@@ -1682,7 +1712,7 @@ fn prepare(
         payload,
         rules,
         decision,
-        shown: Shown::of(tool_call, redactor),
+        shown,
     })
 }
 
@@ -1905,6 +1935,7 @@ impl ApprovalService {
             ticket,
             tool_call,
             options,
+            meta,
             connection,
         } = ctx;
         // §5 step 6: a pending approval keeps only a weak reference.
@@ -1920,7 +1951,15 @@ impl ApprovalService {
             let (task, session) = (task_id.clone(), session_id.clone());
             blocking(move || {
                 prepare(
-                    &store, &redactor, &policy, &task, &session, &tool_call, &options, expires_at,
+                    &store,
+                    &redactor,
+                    &policy,
+                    &task,
+                    &session,
+                    &tool_call,
+                    &options,
+                    meta.as_ref(),
+                    expires_at,
                 )
             })
             .await
@@ -2555,6 +2594,7 @@ fn close_in_tx(
             }
             let code = match reason {
                 CloseReason::LineTooLong => "line_too_long",
+                CloseReason::ProtocolError(why) if why == MODE_RESET_FAILED => MODE_RESET_FAILED,
                 _ => "protocol_error",
             };
             let mut s23 = session_payload(

@@ -6,9 +6,11 @@ pub mod canonical;
 pub mod enums;
 pub mod event;
 pub mod ids;
+pub mod metrics;
 pub mod output;
 pub mod payload;
 pub mod redact;
+pub mod text;
 pub mod time;
 pub mod transitions;
 

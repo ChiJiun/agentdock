@@ -29,7 +29,10 @@ pub mod pr_phase;
 pub mod projection;
 pub mod prompts;
 mod repair;
+mod review;
 pub mod review_events;
+mod review_exits;
+mod review_view;
 mod scheduler;
 pub mod stop;
 pub mod store_sink;
@@ -61,7 +64,7 @@ use crate::checks::CheckService;
 use crate::publish::PublishService;
 use crate::session_runtime::{PromptOrigin, SessionConfig, SessionRuntime};
 use crate::trust_gate::TrustGate;
-use crate::OrchestratorError;
+use crate::{DispatchRefusal, OrchestratorError};
 
 pub use ci_phase::{
     diff_ci_checks, next_poll_delay, read_ci_snapshot, CiDecision, CiEventPlan, CiFlowState,
@@ -80,6 +83,9 @@ pub use pr_phase::{publish_gate, read_pr_for_publish, PublishBlocker, PublishEvi
 pub use projection::{
     accept_event, accept_refusal, project_phase, ActionActor, ActionReason, ActionView,
     CiCheckView, PhaseActions, PhaseInputs, PhaseView, PrCiPhaseView,
+};
+pub use review_view::{
+    FindingView, FindingsView, ReviewFailure, ReviewFailureCode, ReviewerStatus, VerdictView,
 };
 pub use stop::{stop_reason, RepairStopReason, Round};
 pub use store_sink::{ci_round, known_ci_checks, StoreSink};
@@ -140,9 +146,15 @@ pub enum TaskError {
     /// `create`: the project is not registered, or was removed.
     #[error("the project is not available")]
     ProjectUnavailable,
-    /// `create`: the adapter is not configured.
+    /// `create`, `resume`, `retry`: the adapter is not configured.
     #[error("the adapter is not configured")]
     AdapterUnavailable,
+    /// `create`, `resume`, `retry`: the adapter's entry breaks a launch rule (P3-12).
+    #[error("this agent's settings are not allowed")]
+    AdapterNotAllowed,
+    /// `create`, `resume`, `retry`: the user has not confirmed the adapter's current terms (P3-12).
+    #[error("the terms and risks of this agent are not confirmed")]
+    AdapterTermsUnconfirmed,
     /// `implementation_done`: the worktree has changes and no (or a blank) commit message.
     #[error("the worktree has changes; a commit message is required")]
     CommitMessageRequired,
@@ -166,6 +178,10 @@ pub enum TaskError {
     /// failed; only pause or cancel close it.
     #[error("the reviewer is still running")]
     ReviewerRunning { close_failed: bool },
+    /// `review_proceed_to_pr` (P8-3b): the latest round has no `mergeable` verdict about the
+    /// tested commit in this stay in `review` (blocking, unparseable, older, or none).
+    #[error("no current review verdict allows a PR")]
+    NoMergeableVerdict,
     #[error("a started operation cannot be interrupted")]
     Uninterruptible,
     /// `stop_turn`: the task's coding session is not running a turn.
@@ -189,6 +205,15 @@ pub enum TaskError {
     Guard(crate::guarded::GuardError),
 }
 
+impl From<DispatchRefusal> for TaskError {
+    fn from(refusal: DispatchRefusal) -> Self {
+        match refusal {
+            DispatchRefusal::AdapterNotAllowed => TaskError::AdapterNotAllowed,
+            DispatchRefusal::TermsUnconfirmed => TaskError::AdapterTermsUnconfirmed,
+        }
+    }
+}
+
 impl From<crate::guarded::GuardError> for TaskError {
     fn from(e: crate::guarded::GuardError) -> Self {
         match e {
@@ -196,6 +221,53 @@ impl From<crate::guarded::GuardError> for TaskError {
             other => TaskError::Guard(other),
         }
     }
+}
+
+/// One list generates the enum, `ALL` and `as_str`, so no code can be missing from `ALL`.
+macro_rules! task_failure_codes {
+    ($($variant:ident => $code:literal),+ $(,)?) => {
+        /// Every `Failure.code` this service writes with `→ failed`. The contract fixes only the
+        /// shape of a code, so this enum is the authority: the UI mirrors `ALL` through the IPC
+        /// fixture `task_view.json` (`failure_codes`).
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum TaskFailureCode {
+            $($variant),+
+        }
+
+        impl TaskFailureCode {
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $code),+
+                }
+            }
+        }
+    };
+}
+
+task_failure_codes! {
+    // Not registered, or removed. A registered project without services has its own codes.
+    ProjectUnavailable => "project_unavailable",
+    GitUnavailable => "git_unavailable",
+    RepositoryUnavailable => "repository_unavailable",
+    Worktree => "worktree",
+    AdapterUnavailable => "adapter_unavailable",
+    LaunchFailed => "launch_failed",
+    // The agent refused the launch with ACP `auth_required`: the user has to sign in first.
+    AuthRequired => "auth_required",
+    PreparationFailed => "preparation_failed",
+    ResumeRefused => "resume_refused",
+    RepairLimit => "repair_limit",
+    AbandonedByUser => "abandoned_by_user",
+}
+
+/// A `Failure` whose message is redacted and bounded, with the redaction rules that fired on it
+/// (stored with the event).
+#[derive(Debug, Clone)]
+pub(crate) struct TaskFailure {
+    pub(crate) failure: Failure,
+    pub(crate) rules: Vec<String>,
 }
 
 /// What `phase_exit` writes as the task transition and which session outcome it passes
@@ -208,7 +280,7 @@ pub(crate) enum PhaseExit {
     /// `launch`: the preparation that failed; `Some` → nothing happens unless that preparation
     /// is still the task's current one (an older preparation never ends a newer run).
     Fail {
-        failure: Failure,
+        failure: TaskFailure,
         launch: Option<u64>,
     },
     /// T39 (P8-4) only; never T29, never carries an acknowledgement.
@@ -218,7 +290,8 @@ pub(crate) enum PhaseExit {
     /// T45 with `Failure{code: "abandoned_by_user"}`.
     Abandon,
     /// A pause AgentDock imposes for safety (P2-8b reasons `workspace_trust_required`,
-    /// `denial_limit_reached`): the steps and session outcome (`abandoned`) of `Pause`, but actor
+    /// `denial_limit_reached`; `auth_required` with a [`DispatchRefusal`], whose code becomes
+    /// `Interruption.detail`): the steps and session outcome (`abandoned`) of `Pause`, but actor
     /// `orchestrator` and no auto-resume. `expected` = the task state the caller saw when it
     /// decided (possibly outside the lock): a task no longer in `expected` is left alone. `launch`
     /// as for `Fail`.
@@ -226,6 +299,7 @@ pub(crate) enum PhaseExit {
         reason: InterruptionReason,
         expected: TaskState,
         launch: Option<u64>,
+        refusal: Option<DispatchRefusal>,
     },
 }
 
@@ -272,11 +346,58 @@ pub struct TaskTestHooks {
     pub verify_before_lock: Option<TestHookFn>,
     /// Awaited in `implementation_done`, under the task lock, right before T13 is written.
     pub done_before_t13: Option<TestHookFn>,
+    /// Awaited under the task lock at the start of `start_review_locked`, before the round is
+    /// registered (the window L4 closes: a command that takes the lock meanwhile waits).
+    pub review_before_register: Option<TestHookFn>,
+    /// Asked before each `SessionRuntime::shutdown` of a task's session; `true` skips it and the
+    /// shutdown counts as failed (logged, the session stays open), as when a real one fails.
+    pub skip_shutdown: Option<ShutdownHookFn>,
+    /// Asked at each [`ReviewFault`] point of a review round; `true` makes that step fail.
+    pub review_fault: Option<ReviewFaultFn>,
+    /// Replaces the time limit of a reviewer's turn (`review::REVIEWER_TURN_TIMEOUT`).
+    pub review_turn_timeout: Option<std::time::Duration>,
     /// Awaited when `ensure_implementation_session` returns, whatever it found or did.
     pub ensure_ended: Option<TestHookFn>,
     /// Awaited when `ensure_implementation_session` starts, before it takes any lock.
     pub before_ensure: Option<TestHookFn>,
 }
+
+/// Where a shutdown is about to run (the argument of [`TaskTestHooks::skip_shutdown`]).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownSite {
+    /// H0 step 4 (`close_open_sessions`).
+    PhaseExit,
+    /// P8-3b step 3 / 4: after the reviewer's verdict was recorded.
+    AfterVerdict,
+    /// P8-3b step 2 (b): a reviewer that is no longer the task's current one.
+    Stale,
+}
+
+/// The steps of a review round that a test can make fail (the store errors they stand for cannot
+/// be provoked from outside).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewFault {
+    /// Re-reading the task after `launch` returned `Ok`.
+    RowAfterLaunch,
+    /// Step 2's reading of the stored facts.
+    Facts,
+    /// Step 3's verdict transaction.
+    RecordVerdict,
+    /// The brief's changed-file list.
+    ChangeSet,
+    /// The preparation before the launch.
+    Prepare,
+}
+
+/// A test hook that may make one step of a review round fail.
+#[doc(hidden)]
+pub type ReviewFaultFn = Arc<dyn Fn(ReviewFault) -> bool + Send + Sync>;
+
+/// A test hook that may veto one shutdown.
+#[doc(hidden)]
+pub type ShutdownHookFn = Arc<dyn Fn(ShutdownSite, &SessionId) -> bool + Send + Sync>;
 
 /// Proof that the caller holds the task lock (§5A rule 6). Not `Clone`; dropping it releases
 /// the lock.
@@ -297,9 +418,31 @@ pub struct ProjectServices {
     pub publish: Arc<PublishService>,
 }
 
-/// The project → services mapping is owned by the app (`None`: unknown project).
-pub type ProjectLookup = Arc<dyn Fn(&ProjectId) -> Option<Arc<ProjectServices>> + Send + Sync>;
-/// Adapter id → its configuration (`None`: not configured). Already validated by the caller.
+/// Why a project has no services. `detail` is AgentDock's own text (it may quote a path); a task
+/// failure redacts it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectUnavailable {
+    /// Unknown, or removed from the registry.
+    NotRegistered,
+    /// Registered, but no usable Git was found.
+    Git { detail: String },
+    /// Registered, but its repository cannot be used (moved, on a missing drive, ...).
+    Repository { detail: String },
+    /// Registered (or the registry could not be read) and the reason is not known.
+    NotReady,
+}
+
+impl From<ProjectUnavailable> for TaskError {
+    fn from(_: ProjectUnavailable) -> Self {
+        Self::ProjectUnavailable
+    }
+}
+
+/// The project → services mapping is owned by the app.
+pub type ProjectLookup =
+    Arc<dyn Fn(&ProjectId) -> Result<Arc<ProjectServices>, ProjectUnavailable> + Send + Sync>;
+/// Adapter id → its configuration (`None`: not configured, or the configuration cannot be read).
+/// Already validated by the caller.
 pub type AdapterLookup = Arc<dyn Fn(&AdapterId) -> Option<AdapterConfig> + Send + Sync>;
 
 /// Everything a [`TaskService`] uses.
@@ -311,7 +454,8 @@ pub struct TaskDeps {
     pub projects: ProjectLookup,
     pub adapters: AdapterLookup,
     /// The app's redactor (known secrets, home directories): what leaves for an agent as a
-    /// repair prompt is redacted with it, the same one the stored logs were redacted with.
+    /// repair prompt is redacted with it, the same one the stored logs were redacted with. P8-3b
+    /// writes a verdict through it plus the adapter's known secrets.
     pub redactor: Arc<Redactor>,
 }
 
@@ -341,6 +485,12 @@ pub(crate) struct Inner {
     /// Why a `verifying` task whose checks passed stays there, with the verifying round it
     /// belongs to (`verify_hold`).
     pub(crate) verify_holds: Mutex<HashMap<TaskId, (i64, verify::VerifyHold)>>,
+    /// The task's review round from the reviewer launch until its turn is handled (P8-3b). Written
+    /// and removed only under the task lock (`review.rs`).
+    pub(crate) reviews_in_flight: Mutex<HashMap<TaskId, review::ReviewInFlight>>,
+    /// Why the task's last review round ended without a usable verdict. Written and removed only
+    /// under the task lock (`review_view.rs`).
+    pub(crate) review_failures: Mutex<HashMap<TaskId, review_view::ReviewFailure>>,
     /// What the user chose at creation, kept for this process. After a restart the adapter comes
     /// from `task.created`, else (an event written before it carried one) from the task's latest
     /// session (`scheduler::adapter_of`); the issue title is not known.
@@ -531,6 +681,8 @@ impl TaskService {
                 launch_generation: AtomicU64::new(0),
                 check_runs: Mutex::new(HashMap::new()),
                 verify_holds: Mutex::new(HashMap::new()),
+                reviews_in_flight: Mutex::new(HashMap::new()),
+                review_failures: Mutex::new(HashMap::new()),
                 meta: Mutex::new(HashMap::new()),
                 tick_lock: tokio::sync::Mutex::new(()),
                 scheduling_held: AtomicBool::new(false),
@@ -560,18 +712,14 @@ impl TaskService {
         if !valid_text(&t.objective) {
             return Err(TaskError::BadObjective);
         }
-        if (self.inner.deps.adapters)(&t.adapter_id).is_none() {
-            return Err(TaskError::AdapterUnavailable);
-        }
-        Ok(())
+        self.dispatch_allowed(&t.adapter_id).map(drop)
     }
 
     /// T01 (user): validates, plans the worktree (no Git write) and appends
     /// `task.created{state: queued, branch, worktree_path, issue_url}`. Then asks the scheduler.
     pub async fn create(&self, t: NewTask) -> Result<TaskId, TaskError> {
         self.validate(&t)?;
-        let project =
-            (self.inner.deps.projects)(&t.project_id).ok_or(TaskError::ProjectUnavailable)?;
+        let project = (self.inner.deps.projects)(&t.project_id)?;
         let task = TaskId::generate();
         let plan = project.worktrees.plan(&project.repo, &task).await?;
         let issue_url = t
@@ -620,7 +768,8 @@ impl TaskService {
             return Err(TaskError::BadObjective);
         }
         // Under the task lock, so a prompt never lands between `implementation_done`'s read of
-        // the worktree and its T13 (the `verifying` checkpoint records `dirty: false`).
+        // the worktree and its T13 (the `verifying` checkpoint records `dirty: false`). The turn
+        // may start after the lock is released; `implementation_done` refuses while it waits.
         let _guard = self.lock_task(task).await;
         self.prompt_locked(task, text).await
     }
@@ -651,11 +800,16 @@ impl TaskService {
                 session.map_or(SessionState::Closed, |(_, s)| s),
             )));
         };
-        let rt = lock(&self.inner.sessions).get(&id).cloned();
+        let rt = self.session_runtime(&id);
         let rt = rt.ok_or(TaskError::Session(OrchestratorError::Closed))?;
+        if rt.prompt_waiting() {
+            return Err(prompt_is_waiting());
+        }
         let text = text.to_owned();
+        let waiting = rt.announce_prompt();
         tokio::spawn(async move {
-            if let Err(e) = rt.prompt(&text, PromptOrigin::User).await {
+            let turn = rt.prompt_announced(&text, PromptOrigin::User, waiting);
+            if let Err(e) = turn.await {
                 tracing::warn!(session_id = %rt.session_id().as_str(), error = %e, "user prompt ended with an error");
             }
         });
@@ -666,12 +820,14 @@ impl TaskService {
     /// `repair`, session `active` or `awaiting_permission`; ACP `session/cancel`, a pending
     /// approval is cancelled by P4-3 §5A row C2). The task keeps its state (`awaiting_approval`
     /// returns to `running` through that row's T17), no session is closed and no process ends.
+    /// A prompt whose turn has not started (the session waits for the agent's `default` mode)
+    /// is withdrawn instead: it is never sent.
     ///
     /// The task lock covers only the lookup: `cancel` runs after it is released, so a
     /// concurrent pause or cancel (which holds the lock while it closes the session) cannot wait
     /// on this call. A turn that ended between the lookup and `cancel` makes `cancel` a no-op
     /// (it sends nothing unless the session is still `active` / `awaiting_permission`).
-    /// `NoLiveTurn` when no turn is running at the lookup.
+    /// `NoLiveTurn` when no turn is running and no prompt waits at the lookup.
     pub async fn stop_turn(&self, task: &TaskId) -> Result<(), TaskError> {
         let guard = self.lock_task(task).await;
         let row = self.row(task).await?;
@@ -679,16 +835,35 @@ impl TaskService {
             return Err(TaskError::NoLiveTurn);
         }
         let live = self.current_coding_session(task).await?;
-        let rt = match live {
-            Some((id, SessionState::Active | SessionState::AwaitingPermission)) => {
-                lock(&self.inner.sessions).get(&id).cloned()
-            }
-            _ => None,
+        let (rt, state) = match live {
+            Some((id, state)) => (self.session_runtime(&id), state),
+            None => (None, SessionState::Closed),
         };
         drop(guard);
         let rt = rt.ok_or(TaskError::NoLiveTurn)?;
-        rt.cancel().await?;
+        if rt.prompt_waiting() {
+            rt.withdraw_waiting().await?;
+        } else if matches!(
+            state,
+            SessionState::Active | SessionState::AwaitingPermission
+        ) {
+            rt.cancel().await?;
+        } else {
+            return Err(TaskError::NoLiveTurn);
+        }
         Ok(())
+    }
+
+    fn session_runtime(&self, session: &SessionId) -> Option<Arc<SessionRuntime>> {
+        lock(&self.inner.sessions).get(session).cloned()
+    }
+
+    /// Whether a prompt was handed to `session` whose turn has not started; `stop_turn`
+    /// withdraws it.
+    #[must_use]
+    pub fn prompt_waiting(&self, session: &SessionId) -> bool {
+        self.session_runtime(session)
+            .is_some_and(|rt| rt.prompt_waiting())
     }
 
     /// `interrupted{user_paused}` (T09 by orchestrator from `preparing`, else by user).
@@ -706,9 +881,12 @@ impl TaskService {
         self.phase_exit(task, PhaseExit::Abandon).await
     }
 
-    /// T44 (user) with `resume_phase` = `interruption.phase`, then normal scheduling.
+    /// T44 (user) with `resume_phase` = `interruption.phase`, then normal scheduling. Refused with
+    /// nothing written when the task's adapter may not be dispatched to.
     pub async fn resume(&self, task: &TaskId) -> Result<(), TaskError> {
         let guard = self.lock_task(task).await;
+        self.recorded_adapter_allowed(task, TaskState::Interrupted)
+            .await?;
         let store = Arc::clone(&self.inner.deps.store);
         let id = guard.task.clone();
         blocking(move || {
@@ -739,8 +917,11 @@ impl TaskService {
     }
 
     /// T47 (user): `failed → queued`; the task restarts from `running` in the same worktree.
+    /// Refused like [`TaskService::resume`].
     pub async fn retry(&self, task: &TaskId) -> Result<(), TaskError> {
         let guard = self.lock_task(task).await;
+        self.recorded_adapter_allowed(task, TaskState::Failed)
+            .await?;
         let store = Arc::clone(&self.inner.deps.store);
         let id = guard.task.clone();
         blocking(move || {
@@ -757,6 +938,23 @@ impl TaskService {
         drop(guard);
         self.kick();
         Ok(())
+    }
+
+    /// [`TaskService::dispatch_allowed`] for a task the user resumes or retries. In any other
+    /// state than `from` the transition refuses by itself. An adapter that is not recorded, or
+    /// that cannot be read, is left to the preparation: it launches nothing and fails the task.
+    async fn recorded_adapter_allowed(
+        &self,
+        task: &TaskId,
+        from: TaskState,
+    ) -> Result<(), TaskError> {
+        if self.row(task).await?.state != from {
+            return Ok(());
+        }
+        match self.adapter_of(task).await {
+            Ok(Some(adapter)) => self.dispatch_allowed(&adapter).map(drop),
+            Ok(None) | Err(_) => Ok(()),
+        }
     }
 
     /// Takes the task's lock (§5A rule 6). Not reentrant.
@@ -806,6 +1004,11 @@ impl TaskService {
             });
         }
     }
+}
+
+/// A prompt that waits is a turn to come: the session counts as active.
+pub(crate) fn prompt_is_waiting() -> TaskError {
+    TaskError::Session(OrchestratorError::NotIdle(SessionState::Active))
 }
 
 /// The phase a task leaves when it is interrupted now (`Interruption.phase`).

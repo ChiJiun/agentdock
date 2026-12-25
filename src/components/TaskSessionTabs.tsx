@@ -43,10 +43,12 @@ function nextPicked(previous: Loaded | null, list: TaskSessionView[]): string | 
  * Session tabs of one task. `onSelect` reports the selected session (null while none exists), so a
  * transcript, the composer and the environment warning can follow it; `onLive` reports the task's
  * live session whichever tab is shown, so a composer can stay mounted behind a read-only tab. Results of a request that
- * started under another `taskId` are dropped; mount with `key={taskId}` as well.
+ * started under another `taskId` are dropped; mount with `key={taskId}` as well. A new `refresh` reads
+ * the list again: a prompt that waits for its turn is not in the store, so no change announces it.
  */
-export function TaskSessionTabs({ taskId, onSelect, onLive }: {
+export function TaskSessionTabs({ taskId, refresh = 0, onSelect, onLive }: {
   taskId: string;
+  refresh?: number;
   onSelect: (session: TaskSessionView | null) => void;
   onLive?: (session: TaskSessionView | null) => void;
 }) {
@@ -92,13 +94,13 @@ export function TaskSessionTabs({ taskId, onSelect, onLive }: {
         ? tr(`transcript.error.${code as typeof TRANSCRIPT_ERROR_CODES[number]}`)
         : tr('taskSessions.loadFailed', { message: err instanceof Error ? err.message : String((err as { message?: unknown } | null)?.message ?? err) }));
     });
-  }, [taskId, version]);
+  }, [taskId, version, refresh]);
 
   const selected = effectiveSession(loaded);
   const selectedId = selected?.session_id ?? null;
   useEffect(() => { report.current(selected); }, [selectedId, selected?.state, selected?.live, selected?.adapter_id]);
   const live = loaded?.list.find(s => s.live) ?? null;
-  useEffect(() => { reportLive.current?.(live); }, [live?.session_id, live?.state]);
+  useEffect(() => { reportLive.current?.(live); }, [live?.session_id, live?.state, live?.prompt_waiting]);
 
   useEffect(() => {
     wanted.current = selectedId;

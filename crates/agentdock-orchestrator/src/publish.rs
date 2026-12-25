@@ -119,6 +119,10 @@ pub enum PublishError {
     BodyFile,
     #[error("a previous attempt has an unknown outcome; reconcile it first")]
     NeedsReconcile,
+    /// Owner decision (2026-12-23): an earlier `pr_create` into `base` may have opened a pull
+    /// request nobody can find, and nothing certain followed. Another base could open a second one.
+    #[error("an earlier attempt of this task to create a pull request has no certain result; only its target branch can be used again")]
+    BaseLocked { base: String },
     /// A push (for `create_pr`: a PR creation) of this task is recorded or started, or either of
     /// the two waits for its approval: finish or decide that one; there is nothing to reconcile yet.
     #[error("a push or pull request of this task is already waiting for approval or running")]

@@ -1717,6 +1717,7 @@ async fn permission_when_session_not_active_is_refused_unrecorded() {
         ticket: PermissionTicket(u64::MAX),
         tool_call: json!({"toolCallId": "call_9", "title": "Late request"}),
         options,
+        meta: None,
         connection,
     };
     tokio::time::timeout(LONG, h.svc.on_permission(synthetic))

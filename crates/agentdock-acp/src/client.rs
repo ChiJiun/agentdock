@@ -142,7 +142,17 @@ pub enum AcpError {
     Process(#[from] ProcessError),
 }
 
+/// ACP `auth_required` (JSON-RPC error code of `session/new`).
+const AUTH_REQUIRED_CODE: i64 = -32000;
+
 impl AcpError {
+    /// The agent refused because the user has to sign in: by its code, or by name in the message
+    /// (some agents answer with another code).
+    pub fn is_auth_required(&self) -> bool {
+        matches!(self, Self::Agent { code, message, .. }
+            if *code == AUTH_REQUIRED_CODE || message.contains("auth_required"))
+    }
+
     /// `Display` followed by the reason in the agent's `error.data`, redacted. ACP SDKs answer an
     /// unexpected failure with the message `Internal error` and the reason only in `data`: a
     /// string, or the `details` / `message` of an object; any other value is shown as JSON.
@@ -816,6 +826,7 @@ async fn run_connection<T>(
                 let session = AcpSessionId(request.session_id.0.to_string());
                 let tool_call = serde_json::to_value(&request.tool_call).unwrap_or(Value::Null);
                 let options = request.options.iter().map(events::option_view).collect();
+                let meta = request.meta.clone().map(Value::Object);
                 // Never waits for the user: the responder is stored and answered later by
                 // `respond_permission`. Only free channel space is awaited, as for updates,
                 // which keeps this event behind the updates the agent sent before it.
@@ -823,6 +834,7 @@ async fn run_connection<T>(
                     session,
                     tool_call,
                     options,
+                    meta,
                     Box::new(SdkResponder(responder)),
                 );
                 if let Some(event) = event {

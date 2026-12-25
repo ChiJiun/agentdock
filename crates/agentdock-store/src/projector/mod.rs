@@ -20,7 +20,7 @@ mod recovery_rules;
 
 pub(crate) use recovery_rules::{bracket, Bracket};
 
-use agentdock_core::payload::common::Interruption;
+use agentdock_core::payload::common::{Failure, Interruption};
 use agentdock_core::payload::operation::OperationTarget;
 use agentdock_core::payload::task::AcceptanceChecklist;
 use agentdock_core::payload::SessionConfigReportedPayload;
@@ -100,6 +100,8 @@ pub struct TaskRow {
     pub last_seq: u64,
     /// `tasks.acceptance_json`: the checklist of the latest `task.acceptance_recorded` (P6-3).
     pub acceptance: Option<AcceptanceChecklist>,
+    /// Why the task entered `failed` (`tasks.failure_json`); `None` once a retry leaves it.
+    pub failure: Option<Failure>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -206,7 +208,8 @@ fn seq(col: usize, v: i64) -> rusqlite::Result<u64> {
 }
 
 const TASK_COLUMNS: &str = "task_id, project_id, state, objective, branch, worktree_path, \
-     interruption_json, awaiting_approval_id, awaiting_return_state, last_seq, acceptance_json";
+     interruption_json, awaiting_approval_id, awaiting_return_state, last_seq, acceptance_json, \
+     failure_json";
 
 fn task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRow> {
     let awaiting_id = opt(7, row.get(7)?, |s| Ok(ApprovalId::parse(s)?))?;
@@ -222,6 +225,7 @@ fn task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRow> {
         awaiting: awaiting_id.zip(awaiting_rs),
         last_seq: seq(9, row.get(9)?)?,
         acceptance: opt(10, row.get(10)?, |s| Ok(serde_json::from_str(s)?))?,
+        failure: opt(11, row.get(11)?, |s| Ok(serde_json::from_str(s)?))?,
     })
 }
 

@@ -51,6 +51,10 @@ const COMMANDS: &[&str] = &[
     "task_resume",
     "task_retry",
     "review_accept_without_pr",
+    "review_findings",
+    "review_proceed_to_pr",
+    "review_send_back",
+    "review_rerun",
     "task_push",
     "task_pr_preview",
     "task_create_pr",
@@ -66,6 +70,8 @@ const COMMANDS: &[&str] = &[
     "checks_load",
     "checks_save",
     "check_templates",
+    "dogfood_summary",
+    "dogfood_export",
 ];
 
 const BUILD_RS: &str = include_str!("../build.rs");

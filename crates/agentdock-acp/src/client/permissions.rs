@@ -36,6 +36,7 @@ struct Pending {
     session: AcpSessionId,
     tool_call: serde_json::Value,
     options: Vec<PermissionOptionView>,
+    meta: Option<serde_json::Value>,
     responder: Box<dyn PermissionResponder>,
 }
 
@@ -46,6 +47,7 @@ impl Pending {
             session: self.session.clone(),
             tool_call: self.tool_call.clone(),
             options: self.options.clone(),
+            meta: self.meta.clone(),
         }
     }
 }
@@ -84,6 +86,7 @@ impl PermissionRegistry {
         session: AcpSessionId,
         tool_call: serde_json::Value,
         options: Vec<PermissionOptionView>,
+        meta: Option<serde_json::Value>,
         responder: Box<dyn PermissionResponder>,
     ) -> Option<AcpEvent> {
         let mut inner = self.lock();
@@ -98,6 +101,7 @@ impl PermissionRegistry {
             session: session.clone(),
             tool_call,
             options,
+            meta,
             responder,
         };
         let queue = inner.sessions.entry(session).or_default();
@@ -243,6 +247,7 @@ mod tests {
             s,
             serde_json::json!({ "toolCallId": format!("call_{id}") }),
             options(),
+            None,
             Box::new(Fake {
                 id,
                 log: log.clone(),

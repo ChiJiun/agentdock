@@ -1,0 +1,42 @@
+{
+  "view": {
+    "tasks": 12,
+    "completed": 10,
+    "failed": 1,
+    "cancelled": 1,
+    "failure_rate": 0.25,
+    "median_wall_clock_ms": 1800000,
+    "p90_wall_clock_ms": 5400000,
+    "mean_interventions": 2.5,
+    "recovery_success_rate": 0.5,
+    "concurrent_peak": 2,
+    "gate8": {
+      "ten_completed": true,
+      "two_concurrent": true,
+      "two_test_repairs": false,
+      "one_app_recovery": true,
+      "no_integrity_errors": true
+    }
+  },
+  "empty_view": {
+    "tasks": 0,
+    "completed": 0,
+    "failed": 0,
+    "cancelled": 0,
+    "failure_rate": 0.0,
+    "mean_interventions": 0.0,
+    "concurrent_peak": 0,
+    "gate8": {
+      "ten_completed": false,
+      "two_concurrent": false,
+      "two_test_repairs": false,
+      "one_app_recovery": false,
+      "no_integrity_errors": true
+    }
+  },
+  "formats": ["markdown", "csv"],
+  "error_codes": [
+    "starting", "startup_failed", "internal", "dogfood_bad_format", "dogfood_bad_path", "dogfood_folder_missing",
+    "dogfood_inside_repo", "dogfood_file_exists", "dogfood_write_failed", "dogfood_read_failed"
+  ]
+}

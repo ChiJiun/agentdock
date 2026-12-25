@@ -13,588 +13,27 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use agentdock_acp::{AdapterConfig, Launch};
+use agentdock_acp::Launch;
 use agentdock_core::attention::{derive_attention, AttentionReason};
 use agentdock_core::redact::Redactor;
 use agentdock_core::{
-    AdapterId, AuthorityId, EventEnvelope, ProjectId, SessionId, SessionRole, SessionState, TaskId,
-    TaskState, Timestamp,
+    AdapterId, EventEnvelope, ProjectId, SessionId, SessionRole, SessionState, TaskId, TaskState,
+    Timestamp,
 };
 use agentdock_integrations::checks::CheckPlatform;
-use agentdock_integrations::git::Git;
-use agentdock_integrations::github::read::IssueRow;
-use agentdock_integrations::worktree::WorktreeManager;
 use agentdock_orchestrator::checks::CheckService;
 use agentdock_orchestrator::{
-    ApprovalService, NewTask, ProjectServices, PublishService, SessionConfig, SystemClock,
-    TaskDeps, TaskError, TaskService, TaskSettings, TaskTestHooks, TrustGate, DEFAULT_ACP_TTL,
+    ApprovalService, NewTask, SessionConfig, SystemClock, TaskError, TaskTestHooks, DEFAULT_ACP_TTL,
 };
-use agentdock_policy::path_scope::WorkspaceScope;
-use agentdock_policy::trust::TrustStatus;
-use agentdock_store::{ArtifactStore, OpenOptions, Store};
-use common::{
-    all_events, assert_replays, force_kill_image, gone_within, image_running, unique_mock_copy,
-    TempDir, ADAPTER,
-};
+use common::{all_events, assert_replays, force_kill_image, image_running, ADAPTER};
 use tokio::sync::Notify;
 
-/// Bound on every wait; generous because a loaded Windows host can take a minute per git call.
-const LONG: Duration = Duration::from_secs(300);
-
-// ---- git, outside the wrapper under test ----------------------------------------------------
-
-static GIT_HOME: OnceLock<PathBuf> = OnceLock::new();
-
-/// Points every variable git uses to find the user's configuration at a private directory, once
-/// per test process, before the first git runs (as P6-1b's tests do).
-fn isolate_git_env() {
-    GIT_HOME.get_or_init(|| {
-        // `cargo build` of the mock agent needs the real HOME (cargo and rustup homes): build
-        // it before HOME moves.
-        common::mock_agent();
-        let home = TempDir::new("home");
-        let path = home.path().to_path_buf();
-        std::mem::forget(home);
-        let global = path.join(".gitconfig");
-        std::fs::write(&global, "").unwrap();
-        for key in ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "GNUPGHOME"] {
-            std::env::set_var(key, &path);
-        }
-        std::env::set_var("GIT_CONFIG_GLOBAL", &global);
-        path
-    });
-}
-
-fn path_dirs() -> Vec<PathBuf> {
-    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect()
-}
-
-fn git_exe() -> PathBuf {
-    for d in path_dirs() {
-        let c = d.join(if cfg!(windows) { "git.exe" } else { "git" });
-        if d.is_absolute() && c.is_file() {
-            return c;
-        }
-    }
-    panic!("no git on PATH");
-}
-
-fn git_ok(dir: &Path, args: &[&str]) {
-    let out = Command::new(git_exe())
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_COMMON_DIR")
-        .arg("-C")
-        .arg(dir)
-        .args([
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@example.invalid",
-            "-c",
-            "commit.gpgsign=false",
-        ])
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
-fn runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .enable_all()
-        .build()
-        .unwrap()
-}
-
-// ---- fixture ----------------------------------------------------------------------------------
-
-/// What `TaskTestHooks.on_launch` saw of one `SessionConfig` (before `edit_launch`).
-#[derive(Debug, Clone)]
-struct Launched {
-    session: SessionId,
-    task: TaskId,
-    role: SessionRole,
-    cwd: PathBuf,
-    supersedes: Option<SessionId>,
-    permission_mode: Option<String>,
-    client_fs: bool,
-    agent_config_paths: Vec<String>,
-}
-
-struct Opts {
-    trusted: bool,
-    /// Commit `.claude/settings.json` into the source repository (P3-9 detects it).
-    agent_config: bool,
-    max_parallel: u8,
-    hooks: TaskTestHooks,
-    permission_mode: Option<String>,
-    client_fs: bool,
-    /// Known secrets of the app's redactor, which the session runtime also redacts with.
-    secrets: Vec<String>,
-}
-
-impl Default for Opts {
-    fn default() -> Self {
-        Self {
-            trusted: true,
-            agent_config: false,
-            max_parallel: 2,
-            hooks: TaskTestHooks::default(),
-            permission_mode: None,
-            client_fs: false,
-            secrets: Vec::new(),
-        }
-    }
-}
-
-struct Fx {
-    svc: Option<TaskService>,
-    store: Arc<Store>,
-    artifacts: Arc<ArtifactStore>,
-    git: Git,
-    mgr: Arc<WorktreeManager>,
-    redactor: Arc<Redactor>,
-    trust: Arc<TrustGate>,
-    project: ProjectId,
-    src: PathBuf,
-    app_data: PathBuf,
-    /// The uniquely named copy of the mock agent every session of this fixture runs.
-    exe: PathBuf,
-    adapter: Arc<Mutex<AdapterConfig>>,
-    /// While set, the adapter lookup answers `None` (the adapter was removed from the settings).
-    adapter_gone: Arc<AtomicBool>,
-    launched: Arc<Mutex<Vec<Launched>>>,
-    settings: TaskSettings,
-    /// Declared last: the store is closed before the directory is removed.
-    dir: TempDir,
-}
-
-impl Fx {
-    async fn new(tag: &str) -> Fx {
-        Fx::with(tag, Opts::default()).await
-    }
-
-    async fn with(tag: &str, opts: Opts) -> Fx {
-        isolate_git_env();
-        let dir = TempDir::new(tag);
-        let base = dunce::canonicalize(dir.path()).unwrap();
-        let src = base.join("src repo");
-        std::fs::create_dir_all(&src).unwrap();
-        git_ok(&src, &["init", "-q", "-b", "main"]);
-        std::fs::write(src.join("readme.txt"), "source\n").unwrap();
-        git_ok(&src, &["add", "readme.txt"]);
-        if opts.agent_config {
-            std::fs::create_dir_all(src.join(".claude")).unwrap();
-            std::fs::write(src.join(".claude").join("settings.json"), "{}\n").unwrap();
-            git_ok(&src, &["add", ".claude/settings.json"]);
-        }
-        git_ok(&src, &["commit", "-q", "-m", "init"]);
-
-        let app_data = base.join("app data");
-        let redactor = Arc::new(Redactor::new(&opts.secrets, &[]));
-        let git = Git::discover(
-            None,
-            &path_dirs(),
-            app_data.join("empty hooks"),
-            redactor.clone(),
-        )
-        .await
-        .unwrap();
-        let mgr = Arc::new(
-            WorktreeManager::new(
-                git.clone(),
-                WorkspaceScope::new(std::slice::from_ref(&src)).unwrap(),
-                WorktreeManager::default_root(&src),
-            )
-            .unwrap(),
-        );
-        let store = Arc::new(
-            Store::open(OpenOptions {
-                path: app_data.join("事件 store.db"),
-                authority: AuthorityId::local(),
-            })
-            .unwrap(),
-        );
-        let artifacts = Arc::new(ArtifactStore::open(&app_data.join("artifacts")).unwrap());
-        let trust = Arc::new(TrustGate::new(
-            app_data.join("workspace-trust.json"),
-            app_data.join("trust-rules.json"),
-        ));
-        if opts.trusted {
-            confirm_trust(&trust, &src, None);
-        }
-        let exe = unique_mock_copy(&dir, tag);
-        let adapter = Arc::new(Mutex::new(AdapterConfig {
-            id: ADAPTER.into(),
-            label: "Mock agent".into(),
-            launch: Launch::Executable {
-                program: exe.clone(),
-            },
-            args: vec!["--scenario".into(), "scripted".into()],
-            auth_env_names: vec![],
-            extra_env: vec![],
-            permission_mode: opts.permission_mode.clone(),
-            client_fs: opts.client_fs,
-        }));
-        let mut fx = Fx {
-            svc: None,
-            store,
-            artifacts,
-            git,
-            mgr,
-            redactor,
-            trust,
-            project: ProjectId::generate(),
-            src,
-            app_data,
-            exe,
-            adapter,
-            adapter_gone: Arc::new(AtomicBool::new(false)),
-            launched: Arc::new(Mutex::new(Vec::new())),
-            settings: TaskSettings {
-                max_parallel_tasks: opts.max_parallel,
-                max_repair_rounds: 3,
-            },
-            dir,
-        };
-        fx.svc = Some(fx.build(opts.hooks));
-        fx
-    }
-
-    /// A new `TaskService` (and new approval, check and publish services) over the fixture's
-    /// store, repositories and adapter, as the app builds them at startup.
-    fn build(&self, hooks: TaskTestHooks) -> TaskService {
-        let approvals = Arc::new(ApprovalService::new(
-            self.store.clone(),
-            self.app_data.join("policy.json"),
-            Arc::new(SystemClock),
-            DEFAULT_ACP_TTL,
-        ));
-        let (owner, repo) = (
-            self.project.clone(),
-            self.src.to_string_lossy().into_owned(),
-        );
-        let repo_of = {
-            let (owner, repo) = (owner.clone(), repo.clone());
-            Arc::new(move |p: &ProjectId| (*p == owner).then(|| repo.clone()))
-        };
-        let services = Arc::new(ProjectServices {
-            repo,
-            worktrees: self.mgr.clone(),
-            git: self.git.clone(),
-            checks: CheckService::new(
-                self.store.clone(),
-                self.artifacts.clone(),
-                self.redactor.clone(),
-                self.mgr.clone(),
-                self.git.clone(),
-                self.app_data.join("checks.json"),
-                repo_of.clone(),
-            ),
-            publish: Arc::new(PublishService::new(
-                self.store.clone(),
-                approvals.clone(),
-                self.mgr.clone(),
-                self.git.clone(),
-                self.redactor.clone(),
-                repo_of,
-            )),
-        });
-        let (adapter, gone) = (self.adapter.clone(), self.adapter_gone.clone());
-        let launched = self.launched.clone();
-        let user_on_launch = hooks.on_launch.clone();
-        let mut hooks = hooks;
-        hooks.on_launch = Some(Arc::new(move |cfg: &SessionConfig| {
-            launched.lock().unwrap().push(Launched {
-                session: cfg.session_id.clone(),
-                task: cfg.task_id.clone(),
-                role: cfg.role,
-                cwd: cfg.cwd.clone(),
-                supersedes: cfg.supersedes_session_id.clone(),
-                permission_mode: cfg.permission_mode.clone(),
-                client_fs: cfg.client_fs,
-                agent_config_paths: cfg.agent_config_paths.clone(),
-            });
-            if let Some(f) = &user_on_launch {
-                f(cfg);
-            }
-        }));
-        TaskService::new(
-            TaskDeps {
-                store: self.store.clone(),
-                artifacts: self.artifacts.clone(),
-                approvals,
-                trust: self.trust.clone(),
-                redactor: self.redactor.clone(),
-                projects: Arc::new(move |p: &ProjectId| (*p == owner).then(|| services.clone())),
-                adapters: Arc::new(move |id: &AdapterId| {
-                    (id.as_str() == ADAPTER && !gone.load(Ordering::SeqCst))
-                        .then(|| adapter.lock().unwrap().clone())
-                }),
-            },
-            self.settings,
-        )
-        .with_test_hooks(hooks)
-    }
-
-    fn svc(&self) -> &TaskService {
-        self.svc.as_ref().expect("service running")
-    }
-
-    fn set_scenario(&self, scenario: &str) {
-        self.adapter.lock().unwrap().args = vec!["--scenario".into(), scenario.into()];
-    }
-
-    async fn create(&self, objective: &str) -> TaskId {
-        self.create_with_issue(objective, None).await
-    }
-
-    async fn create_with_issue(&self, objective: &str, issue: Option<IssueRow>) -> TaskId {
-        self.svc()
-            .create(NewTask {
-                project_id: self.project.clone(),
-                objective: objective.into(),
-                adapter_id: AdapterId::parse(ADAPTER).unwrap(),
-                issue,
-            })
-            .await
-            .unwrap()
-    }
-
-    fn state(&self, task: &TaskId) -> TaskState {
-        self.store.task(task).unwrap().expect("task row").state
-    }
-
-    async fn wait_task(&self, task: &TaskId, want: TaskState) {
-        let deadline = Instant::now() + LONG;
-        loop {
-            let state = self.state(task);
-            if state == want {
-                return;
-            }
-            let terminal = matches!(state, TaskState::Failed | TaskState::Cancelled);
-            if Instant::now() >= deadline || terminal {
-                self.cleanup();
-                panic!(
-                    "task stayed {state:?}, wanted {want:?}; events: {:#?}",
-                    summary(&self.task_events(task))
-                );
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-
-    /// Waits until `pred` holds for the task's events.
-    async fn wait_events(
-        &self,
-        task: &TaskId,
-        what: &str,
-        pred: impl Fn(&[EventEnvelope]) -> bool,
-    ) {
-        let deadline = Instant::now() + LONG;
-        loop {
-            let evs = self.task_events(task);
-            if pred(&evs) {
-                return;
-            }
-            if Instant::now() >= deadline {
-                self.cleanup();
-                panic!("never saw {what}; events: {:#?}", summary(&evs));
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-
-    async fn wait_session(&self, task: &TaskId, want: SessionState) -> SessionId {
-        let deadline = Instant::now() + LONG;
-        loop {
-            let rows = self.store.sessions_of(task).unwrap();
-            if let Some(row) = rows.last().filter(|r| r.state == want) {
-                return row.id.clone();
-            }
-            if Instant::now() >= deadline {
-                self.cleanup();
-                panic!(
-                    "latest session never {want:?}: {:?}; events: {:#?}",
-                    rows.iter().map(|r| r.state).collect::<Vec<_>>(),
-                    summary(&self.task_events(task))
-                );
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-
-    fn task_events(&self, task: &TaskId) -> Vec<EventEnvelope> {
-        all_events(&self.store)
-            .into_iter()
-            .filter(|e| e.task_id.as_ref() == Some(task))
-            .collect()
-    }
-
-    fn sessions(&self, task: &TaskId) -> Vec<agentdock_store::SessionRow> {
-        self.store.sessions_of(task).unwrap()
-    }
-
-    fn worktree_of(&self, task: &TaskId) -> PathBuf {
-        PathBuf::from(
-            self.store
-                .task(task)
-                .unwrap()
-                .unwrap()
-                .worktree_path
-                .expect("worktree path"),
-        )
-    }
-
-    async fn no_process_left(&self) {
-        let exe = self.exe.clone();
-        if !gone_within(Duration::from_secs(60), || image_running(&exe)).await {
-            force_kill_image(&exe);
-            panic!("an agent process of this test was left running");
-        }
-    }
-
-    fn cleanup(&self) {
-        force_kill_image(&self.exe);
-    }
-
-    /// Drops the runtime the service ran on (every task, watcher and session runtime of it dies)
-    /// and the service: the agent processes end and nothing is written for it, as in a crash.
-    fn crash(&mut self, rt: tokio::runtime::Runtime) {
-        rt.shutdown_timeout(Duration::from_secs(10));
-        self.svc = None;
-    }
-
-    /// P2-6 recovery on the store, then a new service (as the app does at startup).
-    fn restart(&mut self, hooks: TaskTestHooks) -> agentdock_store::RecoveryReport {
-        let report = self.store.recover(Timestamp::now()).unwrap();
-        self.svc = Some(self.build(hooks));
-        report
-    }
-
-    fn untrusted_status_digest(&self, worktree: Option<&Path>) -> String {
-        match self.trust.status(&self.src, worktree).unwrap() {
-            TrustStatus::NeedsConfirmation { shown_digest, .. } => shown_digest,
-            TrustStatus::Trusted => panic!("already trusted"),
-        }
-    }
-}
-
-fn confirm_trust(trust: &TrustGate, src: &Path, worktree: Option<&Path>) {
-    match trust.status(src, worktree).unwrap() {
-        TrustStatus::NeedsConfirmation { shown_digest, .. } => {
-            trust.confirm(src, worktree, &shown_digest).unwrap();
-        }
-        TrustStatus::Trusted => {}
-    }
-}
-
-// ---- event helpers ----------------------------------------------------------------------------
-
-/// `(seq, type, actor, from, to, trigger)` of each event, for failure messages.
-fn summary(evs: &[EventEnvelope]) -> Vec<String> {
-    evs.iter()
-        .map(|e| {
-            let p = &e.payload;
-            format!(
-                "{} {} {} {} {}→{} {} {}{}",
-                e.seq,
-                e.event_type.as_str(),
-                e.actor.kind.as_str(),
-                e.session_id.as_ref().map_or("-", |s| s.as_str()),
-                p["from"].as_str().unwrap_or(""),
-                p["to"].as_str().unwrap_or(""),
-                p["trigger"].as_str().unwrap_or(""),
-                p.get("failure").map_or(String::new(), |f| f.to_string()),
-                p.get("interruption")
-                    .map_or(String::new(), |f| f.to_string()),
-            )
-        })
-        .collect()
-}
-
-fn is_task_change(e: &EventEnvelope) -> bool {
-    e.event_type.as_str() == "task.state_changed"
-}
-
-fn is_session_change(e: &EventEnvelope) -> bool {
-    e.event_type.as_str() == "session.state_changed"
-}
-
-/// `(from, to, trigger, actor)` of every `task.state_changed`.
-fn task_changes(evs: &[EventEnvelope]) -> Vec<(String, String, String, String)> {
-    evs.iter()
-        .filter(|e| is_task_change(e))
-        .map(|e| {
-            (
-                e.payload["from"].as_str().unwrap_or("").to_owned(),
-                e.payload["to"].as_str().unwrap().to_owned(),
-                e.payload["trigger"].as_str().unwrap().to_owned(),
-                e.actor.kind.as_str().to_owned(),
-            )
-        })
-        .collect()
-}
-
-fn tc(from: &str, to: &str, trigger: &str, actor: &str) -> (String, String, String, String) {
-    (from.into(), to.into(), trigger.into(), actor.into())
-}
-
-fn find(evs: &[EventEnvelope], f: impl Fn(&EventEnvelope) -> bool) -> Option<&EventEnvelope> {
-    evs.iter().find(|e| f(e))
-}
-
-fn task_change_to<'a>(evs: &'a [EventEnvelope], to: &str) -> Option<&'a EventEnvelope> {
-    find(evs, |e| is_task_change(e) && e.payload["to"] == to)
-}
-
-fn session_change<'a>(
-    evs: &'a [EventEnvelope],
-    session: &SessionId,
-    from: &str,
-    to: &str,
-) -> Option<&'a EventEnvelope> {
-    find(evs, |e| {
-        is_session_change(e)
-            && e.session_id.as_ref() == Some(session)
-            && e.payload["from"] == from
-            && e.payload["to"] == to
-    })
-}
-
-fn prompts(evs: &[EventEnvelope]) -> Vec<&EventEnvelope> {
-    evs.iter()
-        .filter(|e| e.event_type.as_str() == "session.prompt_submitted")
-        .collect()
-}
-
-fn prompt_text(e: &EventEnvelope) -> String {
-    e.payload["content"]["text"]
-        .as_str()
-        .unwrap_or("")
-        .to_owned()
-}
-
-fn issue() -> IssueRow {
-    IssueRow {
-        number: 7,
-        title: "Parser crash".into(),
-        url: "https://github.com/o/r/issues/7".into(),
-    }
-}
+use common::task_fx::*;
 
 // ---- tests ------------------------------------------------------------------------------------
 
@@ -699,6 +138,64 @@ async fn create_refuses_unknown_project_and_adapter() {
         "unknown adapter: {err:?}"
     );
     assert!(fx.store.tasks().unwrap().is_empty());
+}
+
+/// P3-12: `adapters.json` may hold an entry that breaks the launch rules. `create` refuses it
+/// with nothing written; an entry edited after `create` stops the task before any agent starts,
+/// and a resume works once it is fixed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn create_and_launch_refuse_an_adapter_that_breaks_the_rules() {
+    let (reached, release, hold) = gate_first();
+    let fx = Fx::with(
+        "launch-rules",
+        Opts {
+            hooks: TaskTestHooks {
+                before_trust_check: Some(hold),
+                ..TaskTestHooks::default()
+            },
+            ..Opts::default()
+        },
+    )
+    .await;
+    let good = fx.adapter.lock().unwrap().clone();
+    let break_rules = || {
+        let mut adapter = fx.adapter.lock().unwrap();
+        adapter.args.push("--dangerously-skip-permissions".into());
+    };
+    break_rules();
+    let refused = NewTask {
+        project_id: fx.project.clone(),
+        objective: "SAY: hi".into(),
+        adapter_id: AdapterId::parse(ADAPTER).unwrap(),
+        issue: None,
+    };
+    let err = fx.svc().create(refused).await.unwrap_err();
+    assert!(matches!(err, TaskError::AdapterNotAllowed), "{err:?}");
+    assert!(fx.store.tasks().unwrap().is_empty());
+
+    *fx.adapter.lock().unwrap() = good.clone();
+    let task = fx.create("SAY: hi").await;
+    tokio::time::timeout(LONG, reached.notified())
+        .await
+        .unwrap();
+    break_rules();
+    release.notify_one();
+    fx.wait_task(&task, TaskState::Interrupted).await;
+    let evs = fx.task_events(&task);
+    let stop = &task_change_to(&evs, "interrupted").unwrap().payload["interruption"];
+    assert_eq!(stop["reason"], "auth_required");
+    assert_eq!(stop["detail"], "adapter_not_allowed");
+    assert!(fx.sessions(&task).is_empty());
+    assert!(fx.launched.lock().unwrap().is_empty());
+
+    let err = fx.svc().resume(&task).await.unwrap_err();
+    assert!(matches!(err, TaskError::AdapterNotAllowed), "{err:?}");
+    *fx.adapter.lock().unwrap() = good;
+    fx.svc().resume(&task).await.unwrap();
+    fx.wait_task(&task, TaskState::Running).await;
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -901,16 +398,6 @@ async fn prompt_error_data_reaches_the_interrupt_detail_redacted() {
 }
 
 impl Fx {
-    /// A task in `running` whose implementation session is idle after the warm-up turn.
-    async fn running_idle(&self, objective: &str) -> (TaskId, SessionId) {
-        let task = self.create(objective).await;
-        self.wait_task(&task, TaskState::Running).await;
-        self.wait_events(&task, "the first prompt", |evs| !prompts(evs).is_empty())
-            .await;
-        let session = self.wait_session(&task, SessionState::Idle).await;
-        (task, session)
-    }
-
     /// A running task whose agent asks to edit `readme.txt` of the task's own worktree (a user
     /// prompt with `EDIT-PATH:` and `extra` lines): the permission waits for the user and the
     /// task is `awaiting_approval`.
@@ -1077,6 +564,58 @@ async fn cancel_then_agent_exits_before_turn_end() {
     assert!(!evs
         .iter()
         .any(|e| is_task_change(e) && e.payload["to"] == "interrupted"));
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// An agent that needs a sign-in answers `session/new` with ACP `auth_required` (-32000): the task
+/// fails (T10) with that code and the agent's redacted error, both listed on the task row until a
+/// retry leaves `failed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn launch_auth_error_fails_with_auth_required_and_the_agents_error() {
+    let opts = Opts {
+        secrets: vec!["abcdefgh!tail-of-the-secret".into()],
+        ..Opts::default()
+    };
+    let fx = Fx::with("launch-auth", opts).await;
+    fx.set_scenario("auth-required");
+    let task = fx.create("SAY: ok").await;
+    fx.wait_task(&task, TaskState::Failed).await;
+    let evs = fx.task_events(&task);
+    let session = fx.sessions(&task)[0].id.clone();
+    let s03 = session_change(&evs, &session, "starting", "failed").expect("S03");
+    assert_eq!(s03.payload["error"]["code"], "auth_required");
+    let t10 = task_change_to(&evs, "failed").unwrap();
+    assert!(s03.seq < t10.seq);
+    assert_eq!(t10.payload["trigger"], "preparation_failed");
+    let failure = &t10.payload["failure"];
+    assert_eq!(failure["code"], "auth_required");
+    let message = failure["message"].as_str().unwrap();
+    assert!(
+        message.contains("-32000: Authentication required: connect ECONNREFUSED"),
+        "{message}"
+    );
+    assert!(
+        message.contains("token [REDACTED:github_token]"),
+        "{message}"
+    );
+    for e in &evs {
+        let json = serde_json::to_string(e).unwrap();
+        assert!(!json.contains("ghp_0"), "{json}");
+        assert!(!json.contains("tail-of-the-secret"), "{json}");
+    }
+    assert!(!s03.redaction.applied_rules.is_empty());
+    for rule in &s03.redaction.applied_rules {
+        assert!(t10.redaction.applied_rules.contains(rule), "{rule}");
+    }
+    let listed = |task| fx.store.task(task).unwrap().unwrap().failure;
+    assert_eq!(serde_json::to_value(listed(&task)).unwrap(), *failure);
+
+    fx.set_scenario("scripted");
+    fx.svc().retry(&task).await.unwrap();
+    fx.wait_task(&task, TaskState::Running).await;
+    assert_eq!(listed(&task), None);
+    fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
     assert_replays(&fx.store);
 }
@@ -1878,7 +1417,10 @@ fn abandon_interrupted_task_closes_sessions() {
         let t45 = task_change_to(&evs, "failed").unwrap();
         assert_eq!(t45.payload["from"], "interrupted");
         assert_eq!(t45.payload["trigger"], "abandoned");
-        assert_eq!(t45.payload["failure"]["code"], "abandoned_by_user");
+        assert_eq!(
+            t45.payload["failure"],
+            serde_json::json!({"code": "abandoned_by_user"})
+        );
         assert_eq!(t45.actor.kind.as_str(), "user");
         let s21 = session_change(&evs, &old, "disconnected", "closed").expect("S21");
         assert_eq!(s21.payload["trigger"], "abandoned");
@@ -2360,38 +1902,6 @@ async fn replaced_preparation_stops_without_launching() {
 
 // ---- a2-1: implementation done and verify ------------------------------------------------------
 
-/// `agentdock-test-check` (P6-1a), built once per test process.
-fn check_helper() -> PathBuf {
-    static PATH: OnceLock<PathBuf> = OnceLock::new();
-    PATH.get_or_init(|| {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
-        let status = Command::new(env!("CARGO"))
-            .args(["build", "-q", "-p", "agentdock-integrations"])
-            .args(["--bin", "agentdock-test-check"])
-            .current_dir(&root)
-            .status()
-            .expect("run cargo build --bin agentdock-test-check");
-        assert!(status.success(), "building agentdock-test-check failed");
-        let target = match std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from) {
-            Some(dir) if dir.is_absolute() => dir,
-            Some(dir) => root.join(dir),
-            None => root.join("target"),
-        };
-        let mut path = target.join("debug").join("agentdock-test-check");
-        if cfg!(windows) {
-            path.set_extension("exe");
-        }
-        assert!(path.is_file(), "helper not found at {}", path.display());
-        path
-    })
-    .clone()
-}
-
-/// One check of `checks.json` running `agentdock-test-check <args>`.
-fn check_def(name: &str, args: &[&str]) -> serde_json::Value {
-    serde_json::json!({ "name": name, "program": check_helper(), "args": args, "timeout_secs": 120 })
-}
-
 /// A platform this test does not run on.
 fn other_platform() -> CheckPlatform {
     match CheckPlatform::current() {
@@ -2422,12 +1932,6 @@ fn verify_hook(hook: agentdock_orchestrator::tasks::TestHookFn) -> Opts {
 }
 
 impl Fx {
-    /// `<app data>/checks.json` with `defs` for the project.
-    fn write_checks(&self, defs: &[serde_json::Value]) {
-        let file = serde_json::json!({ "version": 1, "projects": { self.project.as_str(): defs } });
-        std::fs::write(self.app_data.join("checks.json"), file.to_string()).unwrap();
-    }
-
     /// A check service over the same store and repository, outside the task service (the
     /// "user ran checks" stand-in of `stale_check_run_never_writes_for_a_newer_round`).
     fn direct_checks(&self) -> CheckService {
@@ -2504,7 +2008,7 @@ async fn happy_path_to_review() {
         .implementation_done(&task, Some("Add done.txt"))
         .await
         .unwrap();
-    fx.wait_task(&task, TaskState::Review).await;
+    fx.wait_review_settled(&task).await;
     let evs = fx.task_events(&task);
     assert_eq!(
         task_changes(&evs)[2..],
@@ -2566,7 +2070,7 @@ async fn only_other_platform_checks_blocks_in_verifying() {
 
     fx.write_checks(&[check_def("unit", &["exit", "0"])]);
     fx.svc().rerun_checks(&task).await.unwrap();
-    fx.wait_task(&task, TaskState::Review).await;
+    fx.wait_review_settled(&task).await;
     fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
     assert_replays(&fx.store);
@@ -2691,7 +2195,7 @@ async fn errored_then_rerun_passes_reaches_review() {
 
     fx.write_checks(&[check_def("unit", &["exit", "0"])]);
     fx.svc().rerun_checks(&task).await.unwrap();
-    fx.wait_task(&task, TaskState::Review).await;
+    fx.wait_review_settled(&task).await;
     assert_eq!(fx.finished_checks(&task), ["errored", "passed"]);
     fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
@@ -2716,7 +2220,7 @@ async fn cancel_then_rerun_reaches_review() {
 
     fx.write_checks(&[check_def("unit", &["exit", "0"])]);
     fx.svc().rerun_checks(&task).await.unwrap();
-    fx.wait_task(&task, TaskState::Review).await;
+    fx.wait_review_settled(&task).await;
     assert_eq!(fx.finished_checks(&task), ["cancelled", "passed"]);
     fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
@@ -2752,7 +2256,7 @@ async fn latest_errored_stays_verifying() {
         check_def("b", &["exit", "0"]),
     ]);
     fx.svc().rerun_checks(&task).await.unwrap();
-    fx.wait_task(&task, TaskState::Review).await;
+    fx.wait_review_settled(&task).await;
     fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
     assert_replays(&fx.store);
@@ -2906,7 +2410,7 @@ async fn prompt_during_t13_waits_then_is_refused() {
     let late = late.await.unwrap();
     assert!(matches!(late, Err(TaskError::Transition(_))), "{late:?}");
     assert_eq!(prompts(&fx.task_events(&task)).len(), prompts_before);
-    fx.wait_task(&task, TaskState::Review).await;
+    fx.wait_review_settled(&task).await;
     fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
     assert_replays(&fx.store);
@@ -2937,7 +2441,7 @@ async fn changed_worktree_stays_verifying() {
 
     std::fs::remove_file(fx.worktree_of(&task).join("late.txt")).unwrap();
     fx.svc().rerun_checks(&task).await.unwrap();
-    fx.wait_task(&task, TaskState::Review).await;
+    fx.wait_review_settled(&task).await;
     fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
     assert_replays(&fx.store);
@@ -3539,7 +3043,7 @@ impl Fx {
                 .unwrap();
         }
         self.svc().implementation_done(&task, None).await.unwrap();
-        self.wait_task(&task, TaskState::Review).await;
+        self.wait_review_settled(&task).await;
         task
     }
 
@@ -3761,6 +3265,7 @@ async fn accept_without_pr_blocked_by_unreconciled_operation() {
     assert!(fx
         .sessions(&task)
         .iter()
+        .filter(|s| s.role != agentdock_core::SessionRole::Review)
         .all(|s| s.state != SessionState::Closed));
     let ops = fx.store.operations_of(&task).unwrap();
     assert_eq!(ops.len(), 1);
@@ -3918,7 +3423,7 @@ async fn failing_check_sends_back_then_passes() {
     fx.wait_session(&task, SessionState::Idle).await;
     fx.write_checks(&[check_def("unit", &["exit", "0"])]);
     fx.svc().implementation_done(&task, None).await.unwrap();
-    fx.wait_task(&task, TaskState::Review).await;
+    fx.wait_review_settled(&task).await;
     assert_eq!(fx.finished_checks(&task), ["failed", "passed"]);
     let evs = fx.task_events(&task);
     assert_eq!(
@@ -4549,8 +4054,41 @@ async fn repair_relaunch_launch_failure_fails_task() {
     let t15 = task_change_to(&evs, "failed").unwrap();
     assert_eq!(t15.payload["from"], "running");
     assert_eq!(t15.payload["failure"]["code"], "launch_failed");
+    // The session's own failure message, as in T10, not the wrapping launch error.
+    let s03 = find(&evs, |e| {
+        e.event_type.as_str() == "session.state_changed" && e.payload["trigger"] == "launch_failed"
+    })
+    .unwrap();
+    assert_eq!(
+        t15.payload["failure"]["message"],
+        s03.payload["error"]["message"]
+    );
     assert_eq!(t15.actor.kind.as_str(), "orchestrator");
     assert!(t22.seq < t15.seq);
+    assert_eq!(prompts(&evs).len(), 1, "no repair prompt was sent");
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// P3-12: the repair relaunch reads the adapter again, so an entry that broke the launch rules
+/// while the task ran starts no second session and gets no repair prompt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repair_relaunch_refuses_an_adapter_that_breaks_the_rules() {
+    let (reached, release, hook) = gate_first();
+    let fx = Fx::with("repair-launch-rules", verify_hook(hook)).await;
+    fx.write_checks(&[failing_check("unit", &[say("broke")], 1)]);
+    let (task, old) = fx.running_idle("SAY: ok").await;
+    fx.failed_run_with_dead_agent(&reached, &task, &old).await;
+    let mut adapter = fx.adapter.lock().unwrap().clone();
+    adapter.args.push("--dangerously-skip-permissions".into());
+    *fx.adapter.lock().unwrap() = adapter;
+    release.notify_one();
+    fx.wait_task(&task, TaskState::Interrupted).await;
+    let evs = fx.task_events(&task);
+    let stop = &task_change_to(&evs, "interrupted").unwrap().payload["interruption"];
+    assert_eq!(stop["reason"], "auth_required");
+    assert_eq!(stop["detail"], "adapter_not_allowed");
+    assert_eq!(fx.launched.lock().unwrap().len(), 1, "no new launch");
     assert_eq!(prompts(&evs).len(), 1, "no repair prompt was sent");
     fx.no_process_left().await;
     assert_replays(&fx.store);

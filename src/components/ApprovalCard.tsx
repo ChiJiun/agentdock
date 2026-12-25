@@ -265,6 +265,7 @@ export function ApprovalCard({ approval, onResolve, onReveal, resolved }: Approv
   const host = approval.source === 'host_policy';
   // An agent title may be Chinese with full-width punctuation: only what runs is checked for look-alikes.
   const title = singleLine(approval.title, host);
+  const review = approval.agent_review === undefined ? undefined : singleLine(approval.agent_review);
   const command = approval.command === undefined ? undefined : shownParts(approval.command, t => visibleCommand(t));
   const locations = approval.locations.map(l => shownParts(l, t => singleLine(t)));
   const originalCommand = original?.command === undefined ? undefined : visibleCommand(original.command);
@@ -309,6 +310,11 @@ export function ApprovalCard({ approval, onResolve, onReveal, resolved }: Approv
       {' '}
       <span className="approval-title-text" style={ISOLATED}>{title.text}</span>
     </p>
+    {review !== undefined && <p className="approval-title approval-agent-review">
+      <span className="approval-title-label">{tr('approval.agentReview')}</span>
+      {' '}
+      <span className="approval-title-text" style={ISOLATED}>{review.text}</span>
+    </p>}
     {command !== undefined && <pre className="approval-command" style={ISOLATED} aria-describedby={describedBy}><Parts parts={command.parts}/></pre>}
     {warnings.map(([name, key]) => <p key={name} id={warn(name)} className={`approval-warning approval-${name}`}
       aria-live={name === 'redacted' || name === 'reserved' ? 'polite' : undefined}>{tr(key)}</p>)}

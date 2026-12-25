@@ -61,6 +61,7 @@ describe('publish IPC (P7-2b-3)', () => {
       ['unsupported_remote', /user name or password/i, /帳號或密碼/],
       ['result_not_recorded', /restart AgentDock/i, /重新啟動 AgentDock/],
       ['outcome_unknown', /network.*sign-in.*git ls-remote origin/i, /網路.*登入.*git ls-remote origin/],
+      ['pr_base_locked', /original base branch.*on GitHub after/i, /原本的目標分支.*建立後到 GitHub/],
       ['bad_pr_text', /65,536 characters/, /內文.*65,536 個字元/],
       ['denied_by_policy', /policy\.json.*deny.*git_push.*pr_write/, /policy\.json.*git_push.*pr_write.*deny/],
       ['untrusted_repo_config', /\.git\/config/, /\.git\/config/],
@@ -102,9 +103,10 @@ describe('publish IPC (P7-2b-3)', () => {
     expect(publishFailureOf(errors.committed)).toEqual({
       code: 'committed_without_checkpoint', branch: 'agentdock/task-1', sha: 'd'.repeat(40),
     });
+    expect(publishFailureOf(errors.base_locked)).toEqual({ code: 'pr_base_locked', base: 'main' });
     const capped = { ...errors.sensitive_range, data: { ...errors.sensitive_range.data, files_omitted: 4 } };
     expect(publishFailureOf(capped)?.filesOmitted).toBe(4);
-    const odd = { code: 'wrong_task_state', data: { task_state: 'x', files: [{ path: 1 }], sha: 'HEAD', branch: 2 } };
+    const odd = { code: 'wrong_task_state', data: { task_state: 'x', files: [{ path: 1 }], sha: 'HEAD', branch: 2, base: 3 } };
     expect(publishFailureOf(odd)).toEqual({ code: 'wrong_task_state' });
     for (const other of [undefined, null, 'x', new Error('x'), { code: 'nope' }, [errors.plain]]) {
       expect(publishFailureOf(other)).toBeUndefined();

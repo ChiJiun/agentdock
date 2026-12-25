@@ -70,6 +70,13 @@ pub fn tool_call_edit(id: &str, title: &str, path: &str) -> Value {
                   "locations":[{"path":path}]}}})
 }
 
+/// A `tool_call` of kind `read` on `path`.
+pub fn tool_call_read(id: &str, title: &str, path: &str) -> Value {
+    json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":SESSION_ID,
+        "update":{"sessionUpdate":"tool_call","toolCallId":id,"title":title,"kind":"read","status":"pending",
+                  "locations":[{"path":path}]}}})
+}
+
 /// `status` is `"completed"` or `"failed"`.
 pub fn tool_call_done(id: &str, status: &str) -> Value {
     json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":SESSION_ID,
@@ -92,6 +99,13 @@ pub fn request_permission_edit(req_id: &str, tool_call_id: &str, title: &str, pa
         "toolCall":{"toolCallId":tool_call_id,"title":title,"kind":"edit","locations":[{"path":path}]},
         "options":[{"optionId":"allow-once","name":"Allow once","kind":"allow_once"},
                    {"optionId":"reject-once","name":"Reject","kind":"reject_once"}]}})
+}
+
+/// As [`request_permission_edit`], but the tool call only reads (`scripted` `REVIEWER-READ-PATH`).
+pub fn request_permission_read(req_id: &str, tool_call_id: &str, title: &str, path: &str) -> Value {
+    let mut request = request_permission_edit(req_id, tool_call_id, title, path);
+    request["params"]["toolCall"]["kind"] = json!("read");
+    request
 }
 
 #[cfg(test)]
