@@ -140,7 +140,7 @@ stateDiagram-v2
 | T46 | `interrupted` | `cancelled` | user | `user_cancel` | persist_then_report | — |
 | T47 | `failed` | `queued` | user | `retry_requested` | persist_then_act | `no_unreconciled_operations`, `retry_restarts_from_running` |
 
-`T39` with actor `user` is the user accepting a green CI run. With actor `integration` it requires merge evidence: a `pr_merge` operation of the task that `succeeded` (or was `reconciled_applied`). AgentDock's own `pr_merge` is an approval-gated operation inside `ci` (`T40`/`T19`), and only the user can grant that approval (see [checkpoint-and-replay.md](checkpoint-and-replay.md#rules)). A merge done by a human directly on GitHub is observed by the user, who completes the task with actor `user`.
+`T39` with actor `user` is the user accepting a green CI run. With actor `integration` it requires merge evidence: a `pr_merge` operation of the task that `succeeded` (or was `reconciled_applied`). AgentDock's own `pr_merge` is an approval-gated operation inside `ci` (`T40`/`T19`), and only the user can grant that approval (see [checkpoint-and-replay.md](checkpoint-and-replay.md#rules)). A merge done by a human directly on GitHub is observed by the user, who completes the task with actor `user`. *Note 2026-12-18 ([ADR-0007](../decisions/0007-approval-modes.md)): "only the user can grant" holds in the `ask` and `auto` approval modes; in `skip_confirmations` the policy actor records the approval.*
 
 Rules checked on **every** `task.state_changed`, in addition to the per-edge conditions:
 
