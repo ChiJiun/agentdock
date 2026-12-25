@@ -10,7 +10,7 @@ use serde::Serialize;
 use crate::event::EventEnvelope;
 use crate::payload::approval::{Refusal, ResolvedState};
 use crate::payload::check::CheckFinishState;
-use crate::payload::common::{SummarySource, UsageScope, UsageSource};
+use crate::payload::common::{SummaryPurpose, SummarySource, UsageScope, UsageSource};
 use crate::payload::session::PromptOrigin;
 use crate::payload::{ApprovalResolvedPayload, EventBody};
 use crate::redact::Redactor;
@@ -217,8 +217,8 @@ fn reason_name(reason: InterruptionReason) -> String {
 /// * `session.prompt_submitted` with `origin: user` after the first prompt AgentDock sent
 ///   (`origin: orchestrator`, or `handoff` for a session that starts from a summary);
 /// * a send-back the user ordered (T27 / T38). Its state change and its prompt are the
-///   orchestrator's, as for an automatic one; the user's note (`session.summary_recorded`,
-///   `user_written`) written right before the state change tells them apart;
+///   orchestrator's, as for an automatic one; the user's note (`session.summary_recorded` by the
+///   `user`, `user_written` for a `handoff`) written right before the state change tells them apart;
 /// * `approval.resolved` with actor `user`;
 /// * `task.state_changed` with actor `user`, except the acceptances T28, T29 and T39 (counted in
 ///   `acceptances`) and T17–T19, which the backend writes for the same click as the
@@ -336,7 +336,9 @@ pub fn task_metrics(events: &[(EventEnvelope, EventBody)]) -> Option<TaskMetrics
                 user_note = false;
             }
             EventBody::SessionSummaryRecorded(p) => {
-                user_note |= p.source == SummarySource::UserWritten;
+                user_note |= by_user
+                    && p.source == SummarySource::UserWritten
+                    && p.purpose == SummaryPurpose::Handoff;
             }
             EventBody::SessionPromptSubmitted(p) => match p.origin {
                 PromptOrigin::Orchestrator | PromptOrigin::Handoff => agentdock_prompted = true,
@@ -1060,6 +1062,29 @@ mod tests {
         let m = metrics(ev);
         assert_eq!(m.human_interventions, 1, "the note is of an earlier one");
         assert_eq!(m.repair_rounds_review, 3);
+    }
+
+    #[test]
+    fn only_the_users_own_handoff_note_makes_a_send_back_count() {
+        let run = |actor: &str, source: &str, purpose: &str| {
+            let mut ev = started();
+            ev.extend([prompt(2, "orchestrator"), verify(3), checks_passed(4)]);
+            ev.push(summary(5, actor, source, purpose));
+            ev.push(mv(
+                5,
+                "orchestrator",
+                "review",
+                "running",
+                "review_blocking_findings",
+            ));
+            let m = metrics(ev);
+            assert_eq!((m.repair_rounds_review, m.integrity_errors), (1, 0));
+            m.human_interventions
+        };
+        assert_eq!(run("user", "user_written", "handoff"), 1);
+        assert_eq!(run("orchestrator", "user_written", "handoff"), 0, "actor");
+        assert_eq!(run("user", "host_generated", "handoff"), 0, "source");
+        assert_eq!(run("user", "user_written", "interruption"), 0, "purpose");
     }
 
     #[test]
