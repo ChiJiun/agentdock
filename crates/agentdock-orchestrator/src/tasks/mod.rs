@@ -35,6 +35,7 @@ mod review_exits;
 mod review_view;
 mod scheduler;
 pub mod stop;
+pub mod store_sink;
 pub mod turn_text;
 pub mod verdict;
 mod verify;
@@ -87,6 +88,7 @@ pub use review_view::{
     FindingView, FindingsView, ReviewFailure, ReviewFailureCode, ReviewerStatus, VerdictView,
 };
 pub use stop::{stop_reason, RepairStopReason, Round};
+pub use store_sink::{ci_round, known_ci_checks, StoreSink};
 pub use verify::{hidden_in_path, VerifyHold, HOLD_FILES_MAX, WORKTREE_CHANGED_AFTER_CHECKS};
 
 /// Longest objective and user prompt, in characters (§1 "Create").
