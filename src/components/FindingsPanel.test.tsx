@@ -433,6 +433,24 @@ describe('FindingsPanel wording by task state', () => {
     expect(page.textContent).not.toMatch(/run the review again/i);
   });
 
+  it.each(REVIEW_FAILURE_CODES.flatMap(code => (['en-US', 'zh-TW'] as const).map(locale => [code, locale] as const)))(
+    'a failure next to an unreadable verdict gives one next step, its own: %s (%s)', async (code, locale) => {
+      const text = catalogs[locale];
+      const steps = new Set<string>([...REVIEW_FAILURE_CODES.map(c => text[`review.failure.${c}.nextStep`]), text['review.verdictError.nextStep']]);
+      const verdict: VerdictView = { ...MERGEABLE, verdict: 'unparseable', error: 'turn_not_ended', suggestions: [] };
+      only({ ...EMPTY, verdict, failure: { code, detail: null } });
+      const { page } = await render(task(), locale);
+      const shown = [...page.querySelectorAll('p')].map(p => p.textContent!).filter(t => steps.has(t));
+      expect(shown).toEqual([text[`review.failure.${code}.nextStep`]]);
+      expect(page.textContent).toContain(text['review.verdictError.turn_not_ended']);
+    });
+
+  it('a timeout offers the send back too, as an unreadable verdict does', () => {
+    for (const text of Object.values(catalogs)) {
+      expect(text['review.failure.turn_timeout.nextStep']).toBe(text['review.verdictError.nextStep']);
+    }
+  });
+
   it('says from here on nothing about a PR step outside review or for a verdict that is not current', async () => {
     only({ ...EMPTY, verdict: MERGEABLE });
     const { page, rerender } = await render();

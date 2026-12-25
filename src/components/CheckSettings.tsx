@@ -168,8 +168,9 @@ export function CheckSettings({ initialProjectId, onStateChange }: { initialProj
   useEffect(() => () => onStateChange?.('clean'), [onStateChange]);
 
   const screen = useRef<HTMLElement>(null);
-  // A new project list can replace the whole editor, so focus moves to the section, which stays.
+  // The pressed button goes away (a new project list can replace the whole editor), so focus moves to the section, which stays.
   const reloadProjects = () => { screen.current?.focus(); loadProjects(); };
+  const reloadTemplates = () => { screen.current?.focus(); loadTemplates(); };
 
   if (!desktop) return <section data-check-settings><p>{tr('checkSettings.desktopOnly')}</p></section>;
 
@@ -177,10 +178,10 @@ export function CheckSettings({ initialProjectId, onStateChange }: { initialProj
   return <section ref={screen} tabIndex={-1} className="check-settings" data-check-settings>
     <p className="adapter-help">{tr('checkSettings.runsDirectly')}</p>
     <p className="adapter-help">{tr('checkSettings.noShims')}</p>
-    {projectsFailure && <Retry text={failureText(projectsFailure)} onRetry={loadProjects}/>}
+    {projectsFailure && <Retry text={failureText(projectsFailure)} onRetry={reloadProjects}/>}
     {!projects && !projectsFailure && <p>{tr('checkSettings.loading')}</p>}
     {projects && !selected && <p>{tr('checkSettings.noProject')}</p>}
-    {templatesFailure && <Retry text={failureText(templatesFailure)} onRetry={loadTemplates}/>}
+    {templatesFailure && <Retry text={failureText(templatesFailure)} onRetry={reloadTemplates}/>}
     {selected && <>
       <label className="adapter-field">{tr('checkSettings.project')}
         <select data-checks-project value={selected.project_id} disabled={state === 'saving'}

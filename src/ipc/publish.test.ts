@@ -61,7 +61,7 @@ describe('publish IPC (P7-2b-3)', () => {
       ['unsupported_remote', /user name or password/i, /帳號或密碼/],
       ['result_not_recorded', /restart AgentDock/i, /重新啟動 AgentDock/],
       ['outcome_unknown', /network.*sign-in.*git ls-remote origin/i, /網路.*登入.*git ls-remote origin/],
-      ['pr_base_locked', /original base branch.*on GitHub after/i, /原本的目標分支.*建立後到 GitHub/],
+      ['pr_base_locked', /original base branch.*on GitHub after.*no longer exists.*open the pull request on GitHub/i, /原本的目標分支.*建立後到 GitHub.*刪除.*到 GitHub 開 PR/],
       ['bad_pr_text', /65,536 characters/, /內文.*65,536 個字元/],
       ['denied_by_policy', /policy\.json.*deny.*git_push.*pr_write/, /policy\.json.*git_push.*pr_write.*deny/],
       ['untrusted_repo_config', /\.git\/config/, /\.git\/config/],

@@ -4,7 +4,7 @@ const tauri = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: tauri.listen }));
 
-import { act } from 'react';
+import { StrictMode, act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import fixture from '../../src-tauri/tests/fixtures/ipc/check_settings_view.json';
 import policyFixture from '../../src-tauri/tests/fixtures/ipc/policy_settings_view.json';
@@ -336,6 +336,77 @@ describe('CheckSettings', () => {
     await act(() => new Promise(done => setTimeout(done, 0)));
     expect(projectSelect().value).toBe('prj_B');
     expect(document.activeElement).toBe(q('[data-check-settings]'));
+  });
+
+  it.each([
+    ['project list', 'projects_list', () => PROJECTS],
+    ['templates', 'check_templates', () => TEMPLATES],
+  ] as const)('retry keeps the focus in the section: %s', async (_, command, answer) => {
+    handlers[command] = () => { throw { code: 'store_failed', message: 'x' }; };
+    await mount(<CheckSettings/>);
+    handlers[command] = answer;
+    const retry = q('[data-retry]')!;
+    retry.focus();
+    await click(retry);
+    expect(calls(command)).toHaveLength(2);
+    expect(q('[data-retry]')).toBeNull();
+    expect(document.activeElement).toBe(q('[data-check-settings]'));
+  });
+
+  it('opening the section does not take the focus', async () => {
+    const outside = document.body.appendChild(document.createElement('button'));
+    try {
+      outside.focus();
+      await mount(<CheckSettings/>);
+      expect(rows()).toHaveLength(1);
+      expect(document.activeElement).toBe(outside);
+    } finally {
+      outside.remove();
+    }
+  });
+
+  it('an argument with LF line breaks stays LF when its text is edited', async () => {
+    handlers.checks_load = () => ({ checks: [emptyDef('a', 'C:\\a.exe', ['x\ny'])], digest: DIGEST });
+    await mount(<CheckSettings/>);
+    await type(rows()[0]!.querySelector<HTMLTextAreaElement>('textarea[data-field="arg"]')!, 'x\nyz');
+    await click(saveButton());
+    expect(sent().checks[0]!.args).toEqual(['x\nyz']);
+  });
+
+  it('an argument with mixed line breaks becomes LF when its text is edited, and is unchanged when not', async () => {
+    handlers.checks_load = () => ({ checks: [emptyDef('a', 'C:\\a.exe', ['a\r\nb\nc'])], digest: DIGEST });
+    await mount(<CheckSettings/>);
+    await type(field(0, 'name'), 'b');
+    await click(saveButton());
+    expect(sent().checks[0]!.args).toEqual(['a\r\nb\nc']);
+    await type(rows()[0]!.querySelector<HTMLTextAreaElement>('textarea[data-field="arg"]')!, 'a\nb\ncd');
+    await click(saveButton());
+    expect((calls('checks_save')[1]![1] as { checks: CheckDef[] }).checks[0]!.args).toEqual(['a\nb\ncd']);
+  });
+
+  it('an empty argument is kept', async () => {
+    handlers.checks_load = () => ({ checks: [emptyDef('a', 'C:\\a.exe', ['', 'x'])], digest: DIGEST });
+    await mount(<CheckSettings/>);
+    expect(argValues(0)).toEqual(['', 'x']);
+    await type(field(0, 'name'), 'b');
+    await click(saveButton());
+    expect(sent().checks[0]!.args).toEqual(['', 'x']);
+  });
+
+  it.each(['answer', 'failure'])('a late %s of an earlier load of the same project is ignored', async kind => {
+    // StrictMode runs the load effect twice; without it two loads of one project never overlap.
+    const replies = [deferred<unknown>(), deferred<unknown>()];
+    let n = 0;
+    handlers.checks_load = () => replies[n++]!.promise;
+    await mount(<StrictMode><CheckSettings/></StrictMode>);
+    expect(calls('checks_load').map(c => c[1])).toEqual([{ projectId: 'prj_A' }, { projectId: 'prj_A' }]);
+    await act(async () => replies[1]!.resolve({ checks: [emptyDef('second', 'C:\\b.exe', [])], digest: 'c'.repeat(64) }));
+    await act(async () => {
+      if (kind === 'answer') replies[0]!.resolve(view());
+      else replies[0]!.reject({ code: 'checks_unreadable', message: 'late' });
+    });
+    expect(field(0, 'name').value).toBe('second');
+    expect(q('[role="alert"]')).toBeNull();
   });
 
   it('an argument with CRLF line breaks keeps them when its text is edited', async () => {

@@ -102,6 +102,7 @@ describe('TaskComposer', () => {
     for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
       const { page, rerender } = await render(task('running'), { ...IDLE, prompt_waiting: true }, locale);
       expect(page.textContent).toContain(catalog['composer.waiting']);
+      expect(catalog['composer.waiting']).toContain('default');
       expect(page.textContent).not.toContain(catalog['composer.working']);
       expect(named(page, catalog['composer.stop'])).toBeDefined();
       await rerender(task('running'), { ...RUNNING, prompt_waiting: true });

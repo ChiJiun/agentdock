@@ -251,7 +251,8 @@ function Panel({ task, onChanged, drafts }: PanelProps): ReactElement {
       {canAct && !verdict.current && <p>{tr('review.stale')}</p>}
       <p><small>{tr('review.commit', { sha: verdict.head_sha.slice(0, 12) })}</small></p>
       {verdict.error !== null && <p>{tr(`review.verdictError.${verdict.error}`)}</p>}
-      {verdict.error !== null && canAct && <p>{tr('review.verdictError.nextStep')}</p>}
+      {/* A failure gives its own next step above. */}
+      {verdict.error !== null && canAct && failure === null && <p>{tr('review.verdictError.nextStep')}</p>}
       {canAct && verdict.current && verdict.verdict === 'mergeable' && <p>{tr('review.noPrStep')}</p>}
       <FindingList kind="blocking" heading={tr('review.blockingList', { count: verdict.blocking.length })} tag={tr('review.tag.blocking')} findings={verdict.blocking}/>
       <FindingList kind="suggestion" heading={tr('review.suggestionList', { count: verdict.suggestions.length })} tag={tr('review.tag.suggestion')} findings={verdict.suggestions}/>

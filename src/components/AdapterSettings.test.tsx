@@ -636,6 +636,7 @@ describe('AdapterSettings', () => {
       const text = row(page, 'my-agy').querySelector('[data-adapter-issue]')?.textContent;
       expect(text).toContain(catalog['adapters.issue.blocked']);
       expect(text).toContain(catalog['adapters.error.adapter_requires_builtin']);
+      expect(text).toMatch(new RegExp(`Node.*${catalog['adapters.manual.executable']}`));
       expect(button(row(page, 'my-agy'), catalog['adapters.issue.fix']).disabled).toBe(false);
       expect(row(page).querySelector('[data-adapter-issue]')).toBeNull();
       expect(row(page).textContent).not.toContain(catalog['adapters.issue.fix']);
@@ -698,6 +699,20 @@ describe('AdapterSettings', () => {
     await click(button(row(page, 'antigravity'), en['adapters.issue.fix']));
     expect(calls('adapter_launch_preview')).toEqual([{ config: agy({ permission_mode: 'default' }) }]);
     expect([...page.querySelectorAll('[data-dropped-args] code')].map(c => c.textContent)).toEqual([script]);
+  });
+
+  it('a custom Node entry whose script is a forbidden option has no fix button; one with only forbidden arguments has', async () => {
+    const option = '--dangerously-skip-permissions';
+    const node = 'C:\\nodejs\\node.exe';
+    const script: AdapterConfig = { ...claude, id: 'my-script', launch: { type: 'node_script', node, script: option }, args: [option] };
+    const args: AdapterConfig = { ...claude, id: 'my-args', launch: { type: 'node_script', node, script: 'C:\\x\\dangerously.js' }, args: [option, 'x'] };
+    const issue = 'adapter_forbidden_arg';
+    backend({ adapters_list: () => ({ version: 1, adapters: [script, args], issues: { 'my-script': issue, 'my-args': issue } }) });
+    const page = await render();
+    expect(row(page, 'my-script').querySelector('[data-adapter-issue]')?.textContent).toContain(en['adapters.error.adapter_forbidden_arg']);
+    expect(row(page, 'my-script').textContent).not.toContain(en['adapters.issue.fix']);
+    await click(button(row(page, 'my-args'), en['adapters.issue.fix']));
+    expect(calls('adapter_launch_preview')).toEqual([{ config: { ...args, args: ['x'] } }]);
   });
 
   it('the preview of a fix lists the arguments that are no longer passed, in both languages', async () => {
