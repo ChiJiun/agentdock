@@ -89,15 +89,9 @@ impl CiFlowState {
         }
     }
 
-    /// [`Self::new`] with the checks this stay in `ci` already recorded (after a restart).
-    pub fn with_known(
-        expected_head: impl Into<String>,
-        known: BTreeMap<String, KnownCheck>,
-    ) -> Self {
-        Self {
-            known,
-            ..Self::new(expected_head)
-        }
+    /// Compares the next snapshot with `known`, the checks this stay in `ci` recorded so far.
+    pub fn set_known(&mut self, known: BTreeMap<String, KnownCheck>) {
+        self.known = known;
     }
 
     pub fn expected_head(&self) -> &str {

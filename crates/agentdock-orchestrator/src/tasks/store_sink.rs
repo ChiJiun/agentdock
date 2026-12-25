@@ -7,15 +7,20 @@
 //! **One poll at a time.** The sink does not look for a check the store already has: two polls that
 //! both compared GitHub with the store before either of them appended would record every new check
 //! twice, and the runs nobody tracks would stay `running`. The lock of `CiWatch::flow`
-//! (`ci_watcher.rs`), held from the read of GitHub until the append is accounted for, is what rules
+//! (`ci_watcher.rs`), held from the read of GitHub until the append is done, is what rules
 //! that out; there is one watch per stay in `ci`, and nothing else may use the sink.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use agentdock_core::{ApprovalReturnState, CheckId, EventBody, EventEnvelope, TaskId, TaskState};
+use agentdock_core::payload::check::CheckFinishState;
+use agentdock_core::payload::CheckFinishedPayload;
+use agentdock_core::{
+    ActorKind, ApprovalReturnState, CheckId, EventBody, EventEnvelope, TaskId, TaskState,
+};
 use agentdock_store::{Error as StoreError, NewEvent, Store, Tx};
 
+use super::append_task_event;
 use super::ci_phase::KnownCheck;
 use super::event_append::EventAppendSink;
 
@@ -54,6 +59,40 @@ pub fn known_ci_checks(
         known.insert(row.get(0)?, KnownCheck { check_id, finished });
     }
     Ok(known)
+}
+
+/// Ends the CI checks still recorded as running, in the transaction with which the task leaves
+/// `ci`. Nobody reads them afterwards, and one that ran for good would count as progress in every
+/// later phase (`derive_attention`): the user would never be asked for a decision. As `cancelled`,
+/// because only recovery may write `outcome_unknown`.
+pub(super) fn end_ci_checks(
+    tx: &mut Tx<'_>,
+    store: &Store,
+    task: &TaskId,
+) -> agentdock_store::Result<()> {
+    let Some(row) = tx.task(task)? else {
+        return Ok(());
+    };
+    let running: Vec<String> = tx
+        .sql()
+        .prepare(
+            "SELECT check_id FROM checks WHERE task_id = ?1 AND origin = 'ci' \
+             AND state = 'running' ORDER BY started_seq",
+        )?
+        .query_map([task.as_str()], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for id in running {
+        let body = EventBody::CheckFinished(CheckFinishedPayload {
+            check_id: CheckId::parse(&id).map_err(|e| StoreError::Rejected(e.to_string()))?,
+            state: CheckFinishState::Cancelled,
+            exit_code: None,
+            duration_ms: None,
+            artifact: None,
+        });
+        let ids = (&row.project_id, task);
+        append_task_event(tx, store, ids, ActorKind::Orchestrator, None, body)?;
+    }
+    Ok(())
 }
 
 pub(super) enum Stay {

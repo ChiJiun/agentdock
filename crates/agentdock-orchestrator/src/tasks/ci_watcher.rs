@@ -3,10 +3,12 @@
 //! - [`TaskService::sync_ci_watches`], called by every `tick`, is what starts a watch, so entering
 //!   `ci` (T34), resuming into it (T08) and a restart need nothing of their own. It ends a watch
 //!   only once the store says that its stay is over: while the stay goes on, a second watch would
-//!   record the same checks again (`store_sink.rs`, "One poll at a time").
+//!   record the same checks again (`store_sink.rs`, "One poll at a time"). A watch whose loop is
+//!   gone without that (it panicked) gets a new loop, not a second watch.
 //! - GitHub is read without the task lock. A poll that ends after the task left `ci` is refused by
 //!   [`StoreSink`], so leaving `ci` waits for no watch.
-//! - A poll writes `check.*` and nothing else. A transition would skip `phase_exit`.
+//! - A poll writes `check.*` and nothing else. What follows from it (T38, T42) is decided anew
+//!   from the store, once the poll is over (`ci_exits.rs`).
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -33,12 +35,13 @@ use crate::OrchestratorError;
 pub(crate) struct CiWatch {
     /// The `entered_ci_seq` of the stay.
     round: i64,
-    /// Held for a whole poll, from the read of GitHub until its events are accounted for.
+    /// Held for a whole poll, from the read of GitHub until its events are written.
     flow: tokio::sync::Mutex<CiFlowState>,
     /// What the last poll found; `None`: not read yet.
     live: Mutex<Option<CiStatus>>,
     /// `live` was changed by somebody else than the loop, which then waits anew.
     wake: Notify,
+    /// The loop holds the only receiver: without one the loop is gone.
     stop: watch::Sender<bool>,
 }
 
@@ -59,8 +62,8 @@ pub enum CiWatchState {
 pub(crate) struct CiPoll {
     pub(crate) round: i64,
     pub(crate) status: CiStatus,
-    /// The failed checks are recorded and nothing is still running: the task can go back to the
-    /// agent.
+    /// The failed checks are recorded and nothing is still running: reason enough to ask
+    /// [`TaskService::after_ci_failure`]. The task may have left `ci` already.
     pub(crate) send_back: bool,
 }
 
@@ -136,53 +139,85 @@ impl TaskService {
                 }
                 // Without a push of this round `read_ci` fails, whatever the head says here.
                 let head = publish_basis(tx, &id)?.push.map(|(_, sha)| sha);
-                let known = known_ci_checks(tx, &id, round)?;
-                let flow = CiFlowState::with_known(head.unwrap_or_default(), known);
-                Ok(Some(Some((round, flow))))
+                Ok(Some(Some((round, head.unwrap_or_default()))))
             })?)
         })
         .await?;
-        let (round, flow) = match (fresh, have) {
+        let (round, head) = match (fresh, have) {
             (None, _) => return Err(not_in_ci()),
             (Some(Some(fresh)), _) => fresh,
-            (Some(None), Some(have)) => return Ok(have),
+            (Some(None), Some(have)) => {
+                self.restart_ended_loop(task, &have);
+                return Ok(have);
+            }
             (Some(None), None) => return Err(not_in_ci()),
         };
-        let watch = {
+        let (watch, stopped) = {
             let mut watches = lock(&self.inner.ci_watches);
             // Another caller was faster, or this one read the store before the task came back.
             if let Some(current) = watches.get(task).filter(|w| w.round >= round) {
                 return Ok(Arc::clone(current));
             }
+            let (stop, stopped) = watch::channel(false);
             let watch = Arc::new(CiWatch {
                 round,
-                flow: tokio::sync::Mutex::new(flow),
+                flow: tokio::sync::Mutex::new(CiFlowState::new(head)),
                 live: Mutex::new(None),
                 wake: Notify::new(),
-                stop: watch::Sender::new(false),
+                stop,
             });
             if let Some(older) = watches.insert(task.clone(), Arc::clone(&watch)) {
                 older.stop.send_replace(true);
             }
-            watch
+            (watch, stopped)
         };
-        tokio::spawn(self.clone().run_ci_watch(task.clone(), Arc::clone(&watch)));
+        let run = self.clone();
+        tokio::spawn(run.run_ci_watch(task.clone(), Arc::clone(&watch), stopped, true));
         Ok(watch)
     }
 
-    async fn run_ci_watch(self, task: TaskId, watch: Arc<CiWatch>) {
-        let mut stop = watch.stop.subscribe();
+    /// A new loop for a watch whose loop ended although the stay goes on. It waits before it
+    /// polls: a loop that panics in every poll must not run as often as `tick` does.
+    fn restart_ended_loop(&self, task: &TaskId, watch: &Arc<CiWatch>) {
+        let stopped = {
+            // Whoever else sees that the loop is gone waits here, and then finds the new one.
+            let _watches = lock(&self.inner.ci_watches);
+            if watch.stop.receiver_count() > 0 {
+                return;
+            }
+            watch.stop.subscribe()
+        };
+        tracing::error!(task_id = %task.as_str(), "the CI watch ended by itself and starts again");
+        let run = self.clone();
+        tokio::spawn(run.run_ci_watch(task.clone(), Arc::clone(watch), stopped, false));
+    }
+
+    async fn run_ci_watch(
+        self,
+        task: TaskId,
+        watch: Arc<CiWatch>,
+        mut stop: watch::Receiver<bool>,
+        mut poll_now: bool,
+    ) {
         loop {
             if *stop.borrow_and_update() {
                 return;
             }
-            let mut flow = watch.flow.lock().await;
-            if !flow.is_stopped() {
-                if let Err(e) = self.poll_watch(&task, &watch, &mut flow).await {
-                    tracing::warn!(task_id = %task.as_str(), error = %e, "CI poll failed");
+            if std::mem::replace(&mut poll_now, true) {
+                let mut flow = watch.flow.lock().await;
+                let polled = match flow.is_stopped() {
+                    true => None,
+                    false => Some(self.poll_watch(&task, &watch, &mut flow).await),
+                };
+                drop(flow);
+                match polled {
+                    Some(Ok(poll)) => self.send_back_after(&task, &poll).await,
+                    Some(Err(e)) => {
+                        tracing::warn!(task_id = %task.as_str(), error = %e, "CI poll failed");
+                    }
+                    None => {}
                 }
             }
-            drop(flow);
             loop {
                 let next = self.next_ci_poll(&watch);
                 let due = async {
@@ -216,10 +251,21 @@ impl TaskService {
         })
     }
 
-    /// Reads GitHub once, now, and records what is new. A watch that a changed head stopped reads
-    /// again and goes on when the head is the pushed commit. The next poll of the loop comes a
-    /// whole interval later. `Transition` when the task is not in `ci`, or left it before the
-    /// events were written.
+    /// Acts on what a poll found. Only after its flow lock was released: the task lock is never
+    /// waited for with it. An error is logged; the next poll finds the same and tries again.
+    async fn send_back_after(&self, task: &TaskId, poll: &CiPoll) {
+        if !poll.send_back {
+            return;
+        }
+        if let Err(e) = self.after_ci_failure(task, poll.round).await {
+            tracing::warn!(task_id = %task.as_str(), error = %e, "the task did not leave ci after a CI failure");
+        }
+    }
+
+    /// Reads GitHub once, now, records what is new and sends the task back when CI failed. A watch
+    /// that a changed head stopped reads again and goes on when the head is the pushed commit. The
+    /// next poll of the loop comes a whole interval later. `Transition` when the task is not in
+    /// `ci`, or left it before the events were written.
     pub(crate) async fn poll_ci(&self, task: &TaskId) -> Result<CiPoll, TaskError> {
         let watch = self.ci_watch_of(task).await?;
         let mut flow = watch.flow.lock().await;
@@ -227,7 +273,9 @@ impl TaskService {
         let polled = self.poll_watch(task, &watch, &mut flow).await;
         drop(flow);
         watch.wake.notify_one();
-        polled
+        let poll = polled?;
+        self.send_back_after(task, &poll).await;
+        Ok(poll)
     }
 
     async fn poll_watch(
@@ -249,6 +297,16 @@ impl TaskService {
                 let (snapshot, fired) = redacted_snapshot(&snapshot, &redactor);
                 rules.extend(fired);
                 send_back = wants_repair(&snapshot);
+                // From the store every time: a poll that panicked after its append must not make
+                // the next one record the same checks again.
+                let (store, id, round) = (
+                    Arc::clone(&self.inner.deps.store),
+                    task.clone(),
+                    watch.round,
+                );
+                let known =
+                    blocking(move || Ok(store.transact(|tx| known_ci_checks(tx, &id, round))?));
+                flow.set_known(known.await?);
                 flow.observe_snapshot(&snapshot)
             }
             Ok(CiRead::HeadChanged { found }) => flow.observe_head_changed(found),
@@ -287,24 +345,12 @@ impl TaskService {
         })
         .await?;
         match done {
-            AppendExecution::Appended {
-                started_checks,
-                finished_checks,
-                ..
-            } => {
-                for (key, id) in started_checks {
-                    flow.record_started(key, id);
-                }
-                for key in finished_checks {
-                    flow.record_finished(&key);
-                }
-            }
-            AppendExecution::NoEvent(_) => {}
+            AppendExecution::Appended { .. } | AppendExecution::NoEvent(_) => {}
             AppendExecution::Refused { .. } if left => {
                 watch.stop.send_replace(true);
                 return Err(left_ci());
             }
-            // Nothing was written and `flow` still lacks it: the next poll writes it.
+            // Nothing was written: the next poll writes it.
             AppendExecution::Refused { reason, .. } => {
                 tracing::warn!(task_id = %task.as_str(), %reason, "CI checks not recorded yet");
                 send_back = false;
@@ -352,5 +398,118 @@ impl TaskService {
             Some(_) => CiWatchState::Polling,
         };
         (state, live)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Instant;
+
+    use agentdock_core::redact::Redactor;
+    use agentdock_core::{AdapterId, AuthorityId, EventEnvelope, ProjectId};
+    use agentdock_store::{ArtifactStore, OpenOptions, Store};
+
+    use super::*;
+    use crate::approvals::{ApprovalService, SystemClock, DEFAULT_ACP_TTL};
+    use crate::tasks::{ProjectUnavailable, TaskDeps, TaskSettings, TaskTestHooks};
+    use crate::trust_gate::TrustGate;
+
+    async fn wait_for(what: &str, holds: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !holds() {
+            assert!(Instant::now() < deadline, "never saw {what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// The first poll panics: the next tick gives the watch one new loop, which waits before it
+    /// polls. Without it nothing would read CI again for as long as the stay lasts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_watch_whose_loop_panicked_goes_on_after_a_tick() {
+        const HAPPY: &str =
+            include_str!("../../../../docs/contracts/fixtures/01-happy-path-pr.jsonl");
+        let dir = std::env::temp_dir().join(format!(
+            "agentdock-orch-unit-ci-watch 測試-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(OpenOptions {
+            path: dir.join("store.db"),
+            authority: AuthorityId::local(),
+        });
+        let store = Arc::new(store.unwrap());
+        // Up to T34: the task is in `ci`.
+        let mut task = None;
+        for line in HAPPY.lines().take(52) {
+            let event: EventEnvelope = serde_json::from_str(line).unwrap();
+            task = event.task_id.clone();
+            store.replay_fixture_event(event).unwrap();
+        }
+        let task = task.unwrap();
+        let polls = Arc::new(AtomicU32::new(0));
+        let seen = Arc::clone(&polls);
+        let svc = TaskService::new(
+            TaskDeps {
+                store: Arc::clone(&store),
+                artifacts: Arc::new(ArtifactStore::open(&dir.join("artifacts")).unwrap()),
+                redactor: Arc::new(Redactor::new(&[], &[])),
+                approvals: Arc::new(ApprovalService::new(
+                    Arc::clone(&store),
+                    dir.join("policy.json"),
+                    Arc::new(SystemClock),
+                    DEFAULT_ACP_TTL,
+                )),
+                trust: Arc::new(TrustGate::new(
+                    dir.join("trust.json"),
+                    dir.join("rules.json"),
+                )),
+                projects: Arc::new(move |_: &ProjectId| {
+                    assert!(seen.fetch_add(1, Ordering::SeqCst) > 0, "simulated panic");
+                    Err(ProjectUnavailable::NotReady)
+                }),
+                adapters: Arc::new(|_: &AdapterId| None),
+            },
+            TaskSettings::default(),
+        );
+        // Longer than a loaded host needs for the ticks below.
+        let interval = Duration::from_secs(2);
+        let svc = svc.with_test_hooks(TaskTestHooks {
+            ci_poll: Some(interval),
+            ..TaskTestHooks::default()
+        });
+        svc.tick().await.unwrap();
+        let watch = Arc::clone(&lock(&svc.inner.ci_watches)[&task]);
+        wait_for("the end of the loop", || watch.stop.receiver_count() == 0).await;
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+        assert_eq!(svc.ci_watch(&task), (CiWatchState::Starting, None));
+
+        let since = Instant::now();
+        for _ in 0..5 {
+            svc.tick().await.unwrap();
+            assert_eq!(watch.stop.receiver_count(), 1, "one loop, not one per tick");
+        }
+        let failures = CiStatus::Unavailable {
+            consecutive_failures: 1,
+        };
+        let polled = (CiWatchState::Polling, Some(failures));
+        wait_for("the next poll", || svc.ci_watch(&task) == polled).await;
+        assert!(since.elapsed() >= interval, "{:?}", since.elapsed());
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
+        let same = lock(&svc.inner.ci_watches).get(&task).cloned();
+        assert!(same.is_some_and(|w| Arc::ptr_eq(&w, &watch)));
+
+        // The end of the stay ends the new loop too.
+        svc.cancel(&task).await.unwrap();
+        wait_for("the end of the watch", || {
+            watch.stop.receiver_count() == 0 && svc.ci_watch(&task).0 == CiWatchState::None
+        })
+        .await;
+        drop((svc, store));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

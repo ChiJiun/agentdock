@@ -11,15 +11,19 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use agentdock_core::attention::{derive_attention, AttentionReason};
 use agentdock_core::payload::check::CheckFinishState;
 use agentdock_core::payload::common::{
-    AcpPermissionContext, AcpPermissionOption, AcpPermissionOptionKind,
+    AcpPermissionContext, AcpPermissionOption, AcpPermissionOptionKind, Failure,
 };
 use agentdock_core::payload::operation::ReconcileFinding;
-use agentdock_core::payload::{ApprovalRequestedPayload, CheckStartedPayload};
+use agentdock_core::payload::{
+    ApprovalRequestedPayload, CheckFinishedPayload, CheckStartedPayload,
+};
 use agentdock_core::{
     acp_permission_fingerprint, ActorKind, ApprovalId, ApprovalReturnState, ApprovalScope,
     ApprovalSource, AuthorityId, CheckId, CheckOrigin, CheckState, EventBody, EventEnvelope,
@@ -32,14 +36,17 @@ use agentdock_orchestrator::tasks::{
     execute_batch, known_ci_checks, project_phase, ActionReason, AppendBatch, AppendExecution,
     CiDecision, CiEventPlan, CiFlowState, CiIntegrationOutcome, CiObservation, CiStatus,
     CiWatchState, EventAppendContext, KnownCheck, PhaseInputs, PhaseOutcome, PublishBlocker,
-    StayReason, StoreSink,
+    StayReason, StoreSink, TestHookFn,
 };
 use agentdock_orchestrator::{EffectOutcome, TaskError, TaskTestHooks, UserDecision};
 use agentdock_store::{CheckRow, OpenOptions, Store};
 use common::pr_fx::{
     checks, held, no_checks, pull, sha, times, PrFx, CHECK_FIELDS, CHECK_LINK, REPO,
 };
-use common::task_fx::{git_ok, is_task_change, runtime, task_changes, tc, Fx as TaskFx, LONG};
+use common::task_fx::{
+    git_ok, is_task_change, prompt_text, prompts, runtime, session_change as session_moved,
+    task_change_to, task_changes, tc, Fx as TaskFx, Opts, LONG,
+};
 use common::{all_events, append_to, assert_replays, session_change, task_change, TempDir};
 use serde_json::json;
 
@@ -462,7 +469,8 @@ fn known_checks_are_rebuilt_from_the_store() {
     }
 
     // A flow rebuilt after a restart writes nothing for what it already recorded.
-    let mut flow = CiFlowState::with_known(SHA, known);
+    let mut flow = CiFlowState::new(SHA);
+    flow.set_known(known);
     assert_eq!(flow.expected_head(), SHA);
     assert!(flow.observe_snapshot(&snapshot(&rows)).plans.is_empty());
 
@@ -1299,7 +1307,8 @@ async fn pause_during_a_ci_read_writes_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn resume_into_ci_starts_a_fresh_watch() {
     let fx = PrFx::published("ci-resume").await;
-    let rules = vec![open_at(&sha(1)), checks(&[("ci", "build", "fail")])];
+    let rows = checks(&[("ci", "build", "fail"), ("ci", "lint", "pending")]);
+    let rules = vec![open_at(&sha(1)), rows];
     let fx = enter_ci(fx, TaskTestHooks::default(), rules).await;
     let failed = CiStatus::Failure {
         failed: vec!["ci / build".into()],
@@ -1316,10 +1325,46 @@ async fn resume_into_ci_starts_a_fresh_watch() {
         ci_states(&fx),
         [
             state_of(name, CheckState::Failed),
+            state_of("ci / lint", CheckState::Cancelled),
             state_of(name, CheckState::Passed)
         ]
     );
     assert_eq!(accept_refused(&fx), None);
+    cancelled(&fx).await;
+}
+
+/// A check that was running when the task was paused: nobody reads it any more, so it ends with
+/// the stay. Left running it would count as progress for good, and the user would never be told
+/// that the green CI of the next stay waits for them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_check_running_at_a_pause_does_not_hide_the_next_green_ci() {
+    let fx = PrFx::published("ci-pause-running").await;
+    let rules = vec![open_at(&sha(1)), checks(&[("ci", "build", "pending")])];
+    let fx = enter_ci(fx, TaskTestHooks::default(), rules).await;
+    wait_watch(&fx, CiWatchState::Polling, CiStatus::Pending).await;
+    let listed = |reason| {
+        let input = fx.store.attention_input().unwrap();
+        let items = derive_attention(&input, true);
+        items.iter().any(|i| i.reason == reason)
+    };
+    assert!(listed(AttentionReason::WorkflowStep), "CI is running");
+    fx.svc().pause(&fx.task).await.unwrap();
+    let ended = state_of("ci / build", CheckState::Cancelled);
+    assert_eq!(ci_states(&fx), std::slice::from_ref(&ended));
+    let last = ci_events(&fx).pop().unwrap();
+    assert_eq!(last.actor.kind, ActorKind::Orchestrator);
+
+    fx.script(vec![open_at(&sha(1)), checks(&[("ci", "build", "pass")])]);
+    resumed_into_ci(&fx).await;
+    wait_watch(&fx, CiWatchState::Polling, CiStatus::Success).await;
+    let passed = state_of("ci / build", CheckState::Passed);
+    assert_eq!(ci_states(&fx), [ended, passed]);
+    assert_eq!(accept_refused(&fx), None);
+    wait_until("the decision that is waiting", || {
+        listed(AttentionReason::PhaseDecisionPending)
+    })
+    .await;
+    assert!(!listed(AttentionReason::WorkflowStep));
     cancelled(&fx).await;
 }
 
@@ -1506,7 +1551,8 @@ async fn secrets_in_check_names_and_links_are_not_stored() {
     wait_until("the other watch", || other.ci_watch(&fx.task) == pending).await;
     assert_eq!(ci_rows(&fx).len(), 2);
 
-    fx.script(vec![open_at(&sha(1)), rows("fail")]);
+    // Not `fail`, which would send the task back.
+    fx.script(vec![open_at(&sha(1)), rows("cancel")]);
     fx.svc().pr_check(&fx.task).await.unwrap();
     let failed = CiStatus::Failure {
         failed: vec![label.to_owned()],
@@ -1514,7 +1560,7 @@ async fn secrets_in_check_names_and_links_are_not_stored() {
     assert_eq!(fx.svc().ci_watch(&fx.task).1, Some(failed));
     assert_eq!(
         ci_states(&fx),
-        [unnamed(), state_of(label, CheckState::Failed)]
+        [unnamed(), state_of(label, CheckState::Cancelled)]
     );
     let events = ci_events(&fx);
     for e in &events {
@@ -1546,4 +1592,469 @@ async fn check_again_in_pr_runs_the_gate() {
     fx.script(vec![open_at(&sha(1)), no_checks()]);
     fx.svc().pr_check(&fx.task).await.unwrap();
     assert_eq!(fx.state(), TaskState::Ci);
+}
+
+// ---- the ways back from `ci` to the agent (T38, T42) -------------------------------------------
+
+/// [`PrFx::published_with_agent`]'s task in `ci`, read every 50 ms.
+async fn ci_with_agent(tag: &str, mut opts: Opts, rows: serde_json::Value) -> PrFx {
+    opts.hooks.ci_poll = Some(Duration::from_millis(50));
+    let fx = PrFx::published_with_agent(tag, opts).await;
+    fx.script(vec![open_at(&sha(1)), rows]);
+    assert_eq!(gate(&fx).await.unwrap(), Ok(()));
+    fx
+}
+
+/// The agent is done with a new commit `sha(n)`, which goes to `ci` as the next PR round.
+async fn next_round(fx: &PrFx, n: u32, rows: serde_json::Value) {
+    fx.wait_session(&fx.task, SessionState::Idle).await;
+    fx.running_to_pr();
+    fx.push_succeeds(&sha(n)).await;
+    fx.script(vec![open_at(&sha(n)), rows]);
+    assert_eq!(gate(fx).await.unwrap(), Ok(()));
+}
+
+fn failing(name: &str) -> serde_json::Value {
+    checks(&[("ci", name, "fail"), ("ci", "docs", "pass")])
+}
+
+fn t38s(fx: &PrFx) -> Vec<EventEnvelope> {
+    let mut events = fx.task_events(&fx.task);
+    events.retain(|e| is_task_change(e) && e.payload["trigger"] == "ci_failed");
+    events
+}
+
+async fn wait_t38s(fx: &PrFx, n: usize) {
+    fx.wait_events(&fx.task, "T38", |_| t38s(fx).len() == n)
+        .await;
+}
+
+/// The task's prompt number `n` (from 0).
+async fn prompt(fx: &PrFx, n: usize) -> EventEnvelope {
+    fx.wait_events(&fx.task, "the prompt", |evs| prompts(evs).len() > n)
+        .await;
+    prompts(&fx.task_events(&fx.task))[n].clone()
+}
+
+/// The text of the first prompt after `resume` / `retry` moved the task on.
+async fn handoff_after(
+    fx: &PrFx,
+    go: impl std::future::Future<Output = Result<(), TaskError>>,
+) -> String {
+    let n = prompts(&fx.task_events(&fx.task)).len();
+    go.await.unwrap();
+    let sent = prompt(fx, n).await;
+    assert_eq!(sent.payload["origin"], "handoff");
+    prompt_text(&sent)
+}
+
+/// Why the task failed.
+async fn failed_with(fx: &PrFx) -> String {
+    fx.wait_task(&fx.task, TaskState::Failed).await;
+    let events = fx.task_events(&fx.task);
+    let t42 = task_change_to(&events, "failed").unwrap();
+    assert_eq!(t42.payload["from"], "ci");
+    assert_eq!(t42.payload["trigger"], "repair_limit_reached");
+    assert_eq!(t42.actor.kind, ActorKind::Orchestrator);
+    assert_eq!(t42.payload["failure"]["code"], "repair_limit");
+    let message = t42.payload["failure"]["message"].as_str();
+    message.unwrap().to_owned()
+}
+
+/// Holds the first `n` send-backs for good: their prompts never reach the agent.
+fn first_not_delivered(n: usize) -> TaskTestHooks {
+    let calls = AtomicUsize::new(0);
+    let hook: TestHookFn = Arc::new(move || {
+        let hold = calls.fetch_add(1, Ordering::SeqCst) < n;
+        Box::pin(async move {
+            if hold {
+                std::future::pending::<()>().await;
+            }
+        })
+    });
+    TaskTestHooks {
+        before_ensure: Some(hook),
+        ..TaskTestHooks::default()
+    }
+}
+
+fn with_hooks(hooks: TaskTestHooks) -> Opts {
+    Opts {
+        hooks,
+        ..Opts::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ci_failure_sends_back_once_per_head() {
+    let fx = ci_with_agent("ci-back", Opts::default(), failing("build")).await;
+    wait_t38s(&fx, 1).await;
+    assert_eq!(t38s(&fx)[0].actor.kind, ActorKind::Orchestrator);
+    let sent = prompt(&fx, 1).await;
+    assert_eq!(sent.payload["origin"], "orchestrator", "the same session");
+    let text = prompt_text(&sent);
+    let listed = format!("\n- ci / build\n  {CHECK_LINK}\n\n");
+    assert!(text.contains(&listed), "{text}");
+    assert!(!text.contains("ci / docs"), "it passed:\n{text}");
+
+    let calls = fx.gh_paths().len();
+    let refused = fx.svc().pr_check(&fx.task).await;
+    assert!(
+        matches!(refused, Err(TaskError::Transition(_))),
+        "{refused:?}"
+    );
+    let gone = (CiWatchState::None, None);
+    wait_until("no watch", || fx.svc().ci_watch(&fx.task) == gone).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(fx.gh_paths().len(), calls, "nobody reads CI any more");
+    assert_eq!(t38s(&fx).len(), 1);
+    assert_eq!(fx.state(), TaskState::Running);
+    cancelled(&fx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failure_with_pending_checks_waits() {
+    let rows = checks(&[("ci", "build", "fail"), ("ci", "docs", "pending")]);
+    let fx = ci_with_agent("ci-back-waits", Opts::default(), rows).await;
+    let failed = CiStatus::Failure {
+        failed: vec!["ci / build".into()],
+    };
+    wait_watch(&fx, CiWatchState::Polling, failed).await;
+    fx.wait_gh_calls(fx.gh_paths().len() + 6).await;
+    assert!(t38s(&fx).is_empty());
+    assert_eq!(fx.state(), TaskState::Ci);
+    fx.script(vec![open_at(&sha(1)), failing("build")]);
+    wait_t38s(&fx, 1).await;
+    cancelled(&fx).await;
+}
+
+/// "Check again" acts on what it finds like the loop does, which here does not poll again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn check_again_sends_a_failed_ci_back() {
+    let fx = PrFx::published("ci-back-again").await;
+    let rows = checks(&[("ci", "build", "pending")]);
+    let rules = vec![open_at(&sha(1)), times(1, rows), failing("build")];
+    let fx = enter_ci(fx, TaskTestHooks::default(), rules).await;
+    wait_watch(&fx, CiWatchState::Polling, CiStatus::Pending).await;
+    fx.svc().pr_check(&fx.task).await.unwrap();
+    assert_eq!(t38s(&fx).len(), 1);
+    cancelled(&fx).await;
+}
+
+/// GitHub says "failed" of a check that is recorded as passed (a rerun between two reads): no
+/// failure is recorded that the prompt could hand over, so the user decides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failure_that_is_not_recorded_does_not_send_back() {
+    let fx = PrFx::published("ci-back-unrecorded").await;
+    let rows = checks(&[("ci", "build", "pass")]);
+    let fx = enter_ci(fx, every(20), vec![open_at(&sha(1)), rows]).await;
+    wait_watch(&fx, CiWatchState::Polling, CiStatus::Success).await;
+    fx.script(vec![open_at(&sha(1)), checks(&[("ci", "build", "fail")])]);
+    let failed = CiStatus::Failure {
+        failed: vec!["ci / build".into()],
+    };
+    wait_watch(&fx, CiWatchState::Polling, failed).await;
+    fx.wait_gh_calls(fx.gh_paths().len() + 6).await;
+    assert!(t38s(&fx).is_empty());
+    assert_eq!(fx.state(), TaskState::Ci);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_cancelled_checks_do_not_send_back() {
+    let fx = PrFx::published("ci-back-cancel").await;
+    let rows = checks(&[("ci", "build", "cancel"), ("ci", "docs", "pass")]);
+    let fx = enter_ci(fx, every(20), vec![open_at(&sha(1)), rows]).await;
+    let failed = CiStatus::Failure {
+        failed: vec!["ci / build".into()],
+    };
+    wait_watch(&fx, CiWatchState::Polling, failed).await;
+    fx.wait_gh_calls(fx.gh_paths().len() + 6).await;
+    assert!(t38s(&fx).is_empty());
+    assert_eq!(fx.state(), TaskState::Ci);
+}
+
+/// The same check fails in two rounds: T42 (the history is read from the events of the CI watch),
+/// and the session ends with the task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ci_repair_limit() {
+    let fx = ci_with_agent("ci-twice-red", Opts::default(), failing("build")).await;
+    wait_t38s(&fx, 1).await;
+    prompt(&fx, 1).await;
+    next_round(&fx, 2, failing("build")).await;
+    assert_eq!(
+        failed_with(&fx).await,
+        "the same CI checks failed twice in a row: ci / build"
+    );
+    assert_eq!(t38s(&fx).len(), 1);
+    fx.wait_session(&fx.task, SessionState::Closed).await;
+    let session = fx.sessions(&fx.task)[0].id.clone();
+    let events = fx.task_events(&fx.task);
+    let closed = session_moved(&events, &session, "idle", "closed").unwrap();
+    assert_eq!(closed.payload["outcome"], "failed");
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// The user's send-back is never refused by the limit, but it counts for the next round.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ci_send_back_ignores_the_repair_limit() {
+    let mut fx = PrFx::published("ci-limit").await;
+    fx.fx.settings.max_repair_rounds = 1;
+    let fx = enter_ci(fx, every(50), vec![open_at(&sha(1)), failing("build")]).await;
+    wait_t38s(&fx, 1).await;
+    prompt(&fx, 0).await;
+
+    let rows = checks(&[("ci", "build", "fail"), ("ci", "docs", "pending")]);
+    next_round(&fx, 2, rows).await;
+    fx.svc().ci_send_back(&fx.task, "Try it").await.unwrap();
+    assert_eq!(t38s(&fx).len(), 2);
+    prompt(&fx, 1).await;
+
+    next_round(&fx, 3, failing("lint")).await;
+    assert_eq!(failed_with(&fx).await, "more than 1 repair rounds");
+    assert_eq!(t38s(&fx).len(), 2);
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// Rounds of another phase and of an earlier start of the app count too.
+#[test]
+fn repair_count_survives_restart() {
+    let rt = runtime();
+    let (mut fx, calls) = rt.block_on(async {
+        let mut fx = PrFx::published("ci-count").await;
+        fx.fx.settings.max_repair_rounds = 2;
+        let fx = enter_ci(fx, every(50), vec![open_at(&sha(1)), failing("build")]).await;
+        wait_t38s(&fx, 1).await;
+        prompt(&fx, 0).await;
+        fx.wait_session(&fx.task, SessionState::Idle).await;
+        // T22 by events.
+        use TaskState::{Running, Verifying};
+        fx.move_to(Running, Verifying, TaskTrigger::ImplementationDone);
+        let check_id = CheckId::generate();
+        let started = CheckStartedPayload {
+            check_id: check_id.clone(),
+            name: "unit".into(),
+            origin: CheckOrigin::Local,
+            command: Some(vec!["cargo".into(), "test".into()]),
+            cwd: Some(".".into()),
+            external_url: None,
+        };
+        let finished = CheckFinishedPayload {
+            check_id,
+            state: CheckFinishState::Failed,
+            exit_code: Some(1),
+            duration_ms: Some(10),
+            artifact: None,
+        };
+        fx.append(ActorKind::Orchestrator, EventBody::CheckStarted(started));
+        fx.append(ActorKind::Orchestrator, EventBody::CheckFinished(finished));
+        fx.move_to(Verifying, Running, TaskTrigger::ChecksFailed);
+        let calls = prompts(&fx.task_events(&fx.task)).len();
+        (fx, calls)
+    });
+    fx.fx.crash(rt);
+    let rt = runtime();
+    rt.block_on(async {
+        fx.no_process_left().await;
+        fx.fx.restart(every(50));
+        fx.svc().resume(&fx.task).await.unwrap();
+        prompt(&fx, calls).await;
+        next_round(&fx, 2, failing("lint")).await;
+        assert_eq!(failed_with(&fx).await, "more than 2 repair rounds");
+        assert_eq!(t38s(&fx).len(), 1);
+        fx.no_process_left().await;
+        assert_replays(&fx.store);
+    });
+}
+
+const NOTE_VAR: &str = "AGENTDOCK_TEST_CI_NOTE_KEY";
+const APP_SECRET: &str = "known-app-secret-0123456789";
+const ADAPTER_SECRET: &str = "known-adapter-secret-9876543210";
+
+/// The user sends the task back while CI still runs. The note, the end of the running check and T38
+/// are one transaction; no secret of the note is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ci_send_back_stores_the_note_with_t38() {
+    std::env::set_var(NOTE_VAR, ADAPTER_SECRET);
+    let opts = Opts {
+        secrets: vec![APP_SECRET.to_owned()],
+        auth_env_names: vec![NOTE_VAR.to_owned()],
+        ..Opts::default()
+    };
+    let rows = checks(&[("ci", "build", "fail"), ("ci", "docs", "pending")]);
+    let fx = ci_with_agent("ci-note", opts, rows).await;
+    wait_until("both checks", || ci_rows(&fx).len() == 2).await;
+    let before = head_seq(&fx);
+    for blank in ["", " \n"] {
+        let refused = fx.svc().ci_send_back(&fx.task, blank).await;
+        assert!(
+            matches!(refused, Err(TaskError::BadObjective)),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(head_seq(&fx), before);
+
+    let note = format!("Skip that job a={APP_SECRET} b={ADAPTER_SECRET} END-NOTE");
+    fx.svc().ci_send_back(&fx.task, &note).await.unwrap();
+    let events = fx.task_events(&fx.task);
+    let written: Vec<_> = events.iter().filter(|e| e.seq > before).take(3).collect();
+    let types: Vec<&str> = written.iter().map(|e| e.event_type.as_str()).collect();
+    assert_eq!(
+        types,
+        [
+            "session.summary_recorded",
+            "check.finished",
+            "task.state_changed"
+        ]
+    );
+    assert_eq!(written[0].actor.kind, ActorKind::User);
+    assert_eq!(written[0].payload["source"], "user_written");
+    assert_eq!(written[0].payload["purpose"], "handoff");
+    assert_eq!(written[2].payload["trigger"], "ci_failed");
+    assert_eq!(written[2].actor.kind, ActorKind::Orchestrator);
+    let docs = state_of("ci / docs", CheckState::Cancelled);
+    assert_eq!(ci_states(&fx)[1], docs);
+
+    let text = prompt_text(&prompt(&fx, 1).await);
+    for want in [
+        "The user's note:\nSkip that job a=[REDACTED",
+        "END-NOTE",
+        "\n- ci / build\n",
+    ] {
+        assert!(text.contains(want), "{want:?} missing:\n{text}");
+    }
+    assert!(!text.contains("ci / docs"), "{text}");
+    let all = serde_json::to_string(&fx.task_events(&fx.task)).unwrap();
+    assert!(!all.contains(APP_SECRET) && !all.contains(ADAPTER_SECRET));
+
+    let before = t38s(&fx).len();
+    let again = fx.svc().ci_send_back(&fx.task, "x").await;
+    assert!(matches!(again, Err(TaskError::Transition(_))), "{again:?}");
+    assert_eq!(t38s(&fx).len(), before);
+    cancelled(&fx).await;
+}
+
+/// The prompt of an automatic T38 never reached the agent: the next session gets it, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn undelivered_ci_failure_is_sent_on_resume() {
+    let opts = with_hooks(first_not_delivered(1));
+    let fx = ci_with_agent("ci-resend", opts, failing("build")).await;
+    wait_t38s(&fx, 1).await;
+    fx.svc().pause(&fx.task).await.unwrap();
+    assert_eq!(prompts(&fx.task_events(&fx.task)).len(), 1, "not delivered");
+    let text = handoff_after(&fx, fx.svc().resume(&fx.task)).await;
+    let listed = format!("\n- ci / build\n  {CHECK_LINK}\n\n");
+    for want in ["SAY: ok", "The pull request's CI failed", &listed] {
+        assert!(text.contains(want), "{want:?} missing:\n{text}");
+    }
+    assert!(!text.contains("The user's note"), "{text}");
+    assert_eq!(t38s(&fx).len(), 1, "a resend is no new round");
+
+    fx.wait_session(&fx.task, SessionState::Idle).await;
+    fx.svc().pause(&fx.task).await.unwrap();
+    let again = handoff_after(&fx, fx.svc().resume(&fx.task)).await;
+    assert!(!again.contains("ci / build"), "sent once:\n{again}");
+    cancelled(&fx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn undelivered_ci_note_survives_a_retry() {
+    let opts = with_hooks(first_not_delivered(1));
+    let rows = checks(&[("ci", "build", "pass")]);
+    let fx = ci_with_agent("ci-resend-note", opts, rows).await;
+    let green = CiStatus::Success;
+    wait_watch(&fx, CiWatchState::Polling, green).await;
+    fx.svc().ci_send_back(&fx.task, "My note").await.unwrap();
+    // T15, as when the relaunch that was to carry the note fails.
+    let (from, to) = (TaskState::Running, TaskState::Failed);
+    let mut t15 = task_change(from, to, TaskTrigger::UnrecoverableError);
+    t15.failure = Some(Failure {
+        code: "launch_failed".into(),
+        message: None,
+    });
+    fx.append(ActorKind::Orchestrator, EventBody::TaskStateChanged(t15));
+
+    let text = handoff_after(&fx, fx.svc().retry(&fx.task)).await;
+    assert!(
+        text.contains("sent this task back from CI.\n\nThe user's note:\nMy note\n"),
+        "{text}"
+    );
+    assert!(!text.contains("ci / build"), "it passed:\n{text}");
+    cancelled(&fx).await;
+}
+
+/// The agent never heard of the first failure, so the same one again is no repeat; the third is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_undelivered_round_is_not_the_same_failure_twice() {
+    let opts = with_hooks(first_not_delivered(1));
+    let fx = ci_with_agent("ci-unheard", opts, failing("build")).await;
+    wait_t38s(&fx, 1).await;
+    next_round(&fx, 2, failing("build")).await;
+    wait_t38s(&fx, 2).await;
+    prompt(&fx, 1).await;
+    next_round(&fx, 3, failing("build")).await;
+    let why = failed_with(&fx).await;
+    assert!(why.contains("twice in a row: ci / build"), "{why}");
+    assert_eq!(t38s(&fx).len(), 2);
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// A read of the stay before ends in the next stay with a failure that is not new, so nothing is
+/// written and the sink refuses nothing: the T38 transaction itself has to see that the stay is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failure_of_an_earlier_stay_does_not_send_back() {
+    let fx = PrFx::published("ci-back-late").await;
+    let rows = checks(&[("ci", "build", "fail"), ("ci", "docs", "pending")]);
+    let rules = vec![
+        open_at(&sha(1)),
+        times(1, rows),
+        held(checks(&[("ci", "build", "fail")]), CI_ANSWER),
+    ];
+    let fx = enter_ci(fx, TaskTestHooks::default(), rules).await;
+    wait_until("both checks", || ci_rows(&fx).len() == 2).await;
+    let calls = fx.gh_paths().len();
+    let reading = {
+        let (svc, task) = (fx.svc().clone(), fx.task.clone());
+        tokio::spawn(async move { svc.pr_check(&task).await })
+    };
+    fx.wait_gh_calls(calls + 2).await;
+    fx.svc().pause(&fx.task).await.unwrap();
+    // Nothing of the new stay is recorded, which the old read would try to finish.
+    fx.script(vec![open_at(&sha(1)), no_checks()]);
+    resumed_into_ci(&fx).await;
+    wait_watch(&fx, CiWatchState::Polling, CiStatus::NoChecks).await;
+    let before = head_seq(&fx);
+
+    fx.let_through(CI_ANSWER);
+    reading.await.unwrap().unwrap();
+    assert_eq!(head_seq(&fx), before, "nothing written");
+    assert_eq!(fx.state(), TaskState::Ci);
+    assert!(t38s(&fx).is_empty());
+    cancelled(&fx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn user_and_watcher_send_back_at_once_write_one_t38() {
+    let rows = checks(&[("ci", "build", "fail"), ("ci", "docs", "pending")]);
+    let fx = ci_with_agent("ci-back-both", Opts::default(), rows).await;
+    wait_until("both checks", || ci_rows(&fx).len() == 2).await;
+    fx.script(vec![open_at(&sha(1)), failing("build")]);
+    let (user, watcher) = tokio::join!(
+        fx.svc().ci_send_back(&fx.task, "My note"),
+        fx.svc().pr_check(&fx.task)
+    );
+    for end in [user, watcher] {
+        assert!(
+            matches!(end, Ok(()) | Err(TaskError::Transition(_))),
+            "{end:?}"
+        );
+    }
+    prompt(&fx, 1).await;
+    fx.wait_session(&fx.task, SessionState::Idle).await;
+    assert_eq!(t38s(&fx).len(), 1);
+    assert_eq!(prompts(&fx.task_events(&fx.task)).len(), 2);
+    assert_eq!(fx.state(), TaskState::Running);
+    cancelled(&fx).await;
 }

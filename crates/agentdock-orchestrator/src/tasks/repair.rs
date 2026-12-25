@@ -24,6 +24,7 @@ use std::sync::Arc;
 use agentdock_core::payload::check::CheckFinishState;
 use agentdock_core::payload::common::ArtifactRef;
 use agentdock_core::payload::CheckFinishedPayload;
+use agentdock_core::redact::Redactor;
 use agentdock_core::{
     ActorKind, CheckOrigin, SessionId, SessionOutcome, SessionRole, SessionState, TaskId,
     TaskState, TaskTrigger,
@@ -31,7 +32,8 @@ use agentdock_core::{
 use agentdock_policy::path_scope::{PathIntent, ScopeDecision, WorkspaceScope};
 use agentdock_store::Tx;
 
-use super::prompts::{self, FailedCheck, REPAIR_LOG_TAIL_BYTES};
+use super::ci_exits::stored_ci_send_back;
+use super::prompts::{self, CiFailure, FailedCheck, REPAIR_LOG_TAIL_BYTES};
 use super::review_exits::stored_send_back;
 use super::stop::{stop_reason, RepairStopReason, Round};
 use super::verify::verifying_round;
@@ -103,14 +105,14 @@ pub(crate) fn round_events(changes: &[StateChange]) -> Vec<RoundEvent> {
     rounds
 }
 
-/// The latest T27 whose text the agent still needs when it never got it: unlike the count, it
-/// outlives a "Retry" (the relaunch that was to carry the user's note may be what failed), but not
-/// a later T28, with which the user accepted the work.
+/// The latest T27 or T38 whose text the agent still needs when it never got it: unlike the count,
+/// it outlives a "Retry" (the relaunch that was to carry the user's note may be what failed), but
+/// not a later T28, with which the user accepted the work.
 fn last_send_back(changes: &[StateChange]) -> Option<RoundEvent> {
     let accepted = last_seq_of(changes, TaskTrigger::ReviewPassed);
     all_rounds(changes)
         .into_iter()
-        .rfind(|r| r.phase == TaskState::Review && r.seq > accepted)
+        .rfind(|r| matches!(r.phase, TaskState::Review | TaskState::Ci) && r.seq > accepted)
 }
 
 /// Every T22, T27 and T38 in `seq` order (the input order does not matter), each with the `seq` at
@@ -129,7 +131,10 @@ fn all_rounds(changes: &[StateChange]) -> Vec<RoundEvent> {
                 window_start,
             });
         }
-        entered.insert(c.to.as_str(), c.seq);
+        // An approval detour (T40, T19) is no new stay in the phase, as for `entered_ci_seq`.
+        if c.trigger != TaskTrigger::ApprovalResolved.as_str() {
+            entered.insert(c.to.as_str(), c.seq);
+        }
     }
     out
 }
@@ -170,6 +175,7 @@ fn state_changes(tx: &Tx<'_>, task: &TaskId) -> Result<Vec<StateChange>, TaskErr
 /// The latest run of one check name: what a repair prompt quotes of it.
 struct LatestRun {
     state: String,
+    external_url: Option<String>,
     exit_code: Option<i64>,
     artifact: Option<ArtifactRef>,
 }
@@ -190,8 +196,8 @@ fn latest_runs(
     let mut stmt = tx
         .sql()
         .prepare(
-            "SELECT name, state, exit_code, artifact_json FROM checks WHERE task_id = ?1 \
-             AND origin = ?2 AND started_seq > CAST(?3 AS INTEGER) \
+            "SELECT name, state, exit_code, artifact_json, external_url FROM checks \
+             WHERE task_id = ?1 AND origin = ?2 AND started_seq > CAST(?3 AS INTEGER) \
              AND started_seq < CAST(?4 AS INTEGER) ORDER BY started_seq",
         )
         .map_err(sqlite!())?;
@@ -203,6 +209,7 @@ fn latest_runs(
                 r.get::<_, String>(0)?,
                 LatestRun {
                     state: r.get(1)?,
+                    external_url: r.get(4)?,
                     exit_code: r.get(2)?,
                     artifact: artifact.and_then(|a| serde_json::from_str(&a).ok()),
                 },
@@ -230,6 +237,23 @@ pub(crate) fn failed_check_names(
         .into_iter()
         .filter(|(_, run)| run.state == "failed")
         .map(|(name, _)| name)
+        .collect())
+}
+
+/// The checks [`failed_check_names`] names for `CheckOrigin::Ci`, with their links.
+pub(super) fn failed_ci_checks(
+    tx: &Tx<'_>,
+    task: &TaskId,
+    after: i64,
+    before: i64,
+) -> Result<Vec<CiFailure>, TaskError> {
+    Ok(latest_runs(tx, task, CheckOrigin::Ci, after, before)?
+        .into_iter()
+        .filter(|(_, run)| run.state == "failed")
+        .map(|(name, run)| CiFailure {
+            name,
+            url: run.external_url,
+        })
         .collect())
 }
 
@@ -297,18 +321,22 @@ pub(super) fn undelivered_round(
     Ok((!prompted_after(tx, task, round.seq)?).then_some(round))
 }
 
-/// What never reached the implementation agent. Nothing for a T38 (its text belongs to P8-4).
+/// What never reached the implementation agent.
 struct Undelivered {
-    /// The latest T27 ([`last_send_back`]): the whole section, from the stored note and verdict.
-    review: Option<String>,
+    /// The latest T27 or T38 ([`last_send_back`]): the whole section, from the stored note and
+    /// verdict or CI checks.
+    send_back: Option<String>,
     /// The failed local checks of the latest round, a T22 after the last Retry (after a Retry the
     /// checks run again anyway).
     checks: Option<Vec<(String, LatestRun)>>,
 }
 
-fn undelivered(tx: &Tx<'_>, task: &TaskId) -> Result<Undelivered, TaskError> {
-    let review = match last_send_back(&state_changes(tx, task)?) {
-        Some(round) if !prompted_after(tx, task, round.seq)? => stored_send_back(tx, task, &round)?,
+fn undelivered(tx: &Tx<'_>, task: &TaskId, redactor: &Redactor) -> Result<Undelivered, TaskError> {
+    let send_back = match last_send_back(&state_changes(tx, task)?) {
+        Some(round) if !prompted_after(tx, task, round.seq)? => match round.phase {
+            TaskState::Ci => stored_ci_send_back(tx, task, &round, redactor)?,
+            _ => stored_send_back(tx, task, &round)?,
+        },
         _ => None,
     };
     let checks = match undelivered_round(tx, task)? {
@@ -322,7 +350,7 @@ fn undelivered(tx: &Tx<'_>, task: &TaskId) -> Result<Undelivered, TaskError> {
         }
         _ => None,
     };
-    Ok(Undelivered { review, checks })
+    Ok(Undelivered { send_back, checks })
 }
 
 /// One failed check as the repair prompt names it, its log read from the stored artifact.
@@ -573,7 +601,8 @@ impl TaskService {
 
     /// Owner decision (#227, "resend the failures"): what the first prompt of a session launched
     /// by a resume or a Retry adds when a round's prompt never reached an agent ([`undelivered`]).
-    /// The T27 comes from the stored note and verdict ([`stored_send_back`]); the T22 is built as
+    /// The T27 comes from the stored note and verdict ([`stored_send_back`]), the T38 from the
+    /// stored note and CI checks ([`stored_ci_send_back`]); the T22 is built as
     /// [`TaskService::repair`] builds it: each log read again from its artifact, cut to its last
     /// 8 KiB and redacted with the app's redactor. It writes nothing, so the round count is
     /// unchanged. A store error is logged and the handoff goes alone; that handoff then counts as
@@ -583,7 +612,8 @@ impl TaskService {
         let root = self.inner.deps.artifacts.root().to_path_buf();
         let redactor = Arc::clone(&self.inner.deps.redactor);
         let read = blocking(move || {
-            let Undelivered { review, checks } = run_tx(&store, |tx| undelivered(tx, &id))?;
+            let Undelivered { send_back, checks } =
+                run_tx(&store, |tx| undelivered(tx, &id, &redactor))?;
             let checks = checks.map(|runs| {
                 let failed: Vec<_> = runs
                     .into_iter()
@@ -593,7 +623,7 @@ impl TaskService {
                     .collect();
                 prompts::repair_section(&redactor, &failed)
             });
-            let sections: Vec<String> = review.into_iter().chain(checks).collect();
+            let sections: Vec<String> = send_back.into_iter().chain(checks).collect();
             Ok((!sections.is_empty()).then(|| sections.join("\n\n")))
         })
         .await;
@@ -962,6 +992,20 @@ mod tests {
         assert_eq!(rounds[0].window_start, 6);
     }
 
+    /// The checks recorded before the approval still belong to the round.
+    #[test]
+    fn an_approval_inside_ci_does_not_shorten_its_round() {
+        let changes = [
+            change(10, "pr_published", "pr", "ci"),
+            change(12, "approval_requested", "ci", "awaiting_approval"),
+            change(13, "approval_resolved", "awaiting_approval", "ci"),
+            change(15, "ci_failed", "ci", "running"),
+        ];
+        let rounds = round_events(&changes);
+        assert_eq!(rounds.len(), 1);
+        assert_eq!(rounds[0].window_start, 10);
+    }
+
     #[test]
     fn categories_come_from_the_blocking_findings_only() {
         let text = r#"{"verdict":"blocking","blocking":[{"title":"a","category":"security"},
@@ -1014,7 +1058,7 @@ mod tests {
         assert_eq!(seq(&changes), Some((15, 14)), "a later T27 does");
         changes.push(change(18, "review_passed", "review", "pr"));
         assert_eq!(seq(&changes), None);
-        assert_eq!(seq(&history()), None);
+        assert_eq!(seq(&history()), Some((11, 10)), "a T38 after that T28");
         assert_eq!(seq(&history()[..8]), Some((6, 5)));
         assert_eq!(seq(&[]), None);
     }
