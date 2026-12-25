@@ -11,6 +11,7 @@ import type { Locale } from '../i18n/language';
 import { catalogs } from '../i18n/messages';
 import { POLICY_CLASS_STATES, POLICY_FILE_ERROR_KINDS, POLICY_FILE_STATES, POLICY_SETTINGS_ERROR_CODES, isPolicySettingsView, type ClassSetting, type PolicySettingsView } from '../ipc/policySettings';
 import { PolicySettings, canEnableSwitch } from './PolicySettings';
+import { SettingsView } from './SettingsView';
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -77,7 +78,7 @@ const switches = () => [...container!.querySelectorAll<HTMLInputElement>('input[
 const button = (name: string) => [...container!.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === name);
 const text = () => plain(container!.textContent ?? '');
 
-describe('PolicySettings (P4-7 PR 5a, read-only)', () => {
+describe('PolicySettings (P4-7 PR 5a)', () => {
   it('the fixture view passes the guard and loads with no arguments', async () => {
     expect(isPolicySettingsView(fixture.view)).toBe(true);
     expect(POLICY_SETTINGS_ERROR_CODES).toHaveLength(12);
@@ -85,11 +86,10 @@ describe('PolicySettings (P4-7 PR 5a, read-only)', () => {
     expect(tauri.invoke.mock.calls).toEqual([['policy_settings_load']]);
   });
 
-  it('draws exactly three disabled switches, in order, and none for the ten other classes', async () => {
+  it('draws exactly three switches, in order, and none for the ten other classes', async () => {
     await mount(baseView());
     const all = switches();
     expect(all).toHaveLength(3);
-    expect(all.every(s => s.disabled)).toBe(true);
     expect(all.map(s => s.closest('[data-policy-row]')?.getAttribute('data-policy-row'))).toEqual(['read_only', 'workspace_edit', 'command']);
     // precondition: the other classes are on screen as plain rows, so "no switch" is not vacuous
     const others = [...container!.querySelectorAll('[data-policy-other]')].map(e => e.getAttribute('data-policy-other'));
@@ -115,6 +115,8 @@ describe('PolicySettings (P4-7 PR 5a, read-only)', () => {
   });
 
   it('every disabled switch points aria-describedby at its own reason element, and that text is visible', async () => {
+    let disabled = 0;
+    let enabled = 0;
     const variants: PolicySettingsView[] = [
       baseView(),
       viewWith(v => { Object.assign(setting(v, 'workspace_edit'), { state: 'denied_by_rule', rule_ids: ['no-edit'] }); }),
@@ -125,11 +127,16 @@ describe('PolicySettings (P4-7 PR 5a, read-only)', () => {
       await mount(view);
       expect(switches()).toHaveLength(3);
       for (const s of switches()) {
-        expect(s.disabled).toBe(true);
         const row = s.closest('[data-policy-row]')!;
         const ids = (s.getAttribute('aria-describedby') ?? '').split(/\s+/).filter(Boolean);
         expect(ids.length, 'aria-describedby').toBeGreaterThan(0);
-        expect(document.getElementById(ids[0]!), 'first id is the row reason').toBe(row.querySelector('[data-reason]'));
+        const reason = row.querySelector('[data-reason]');
+        expect(s.disabled, 'a reason is shown exactly when the switch is disabled').toBe(reason !== null);
+        if (reason === null) enabled += 1;
+        else {
+          disabled += 1;
+          expect(document.getElementById(ids[0]!), 'first id is the row reason').toBe(reason);
+        }
         for (const id of ids) {
           const target = document.getElementById(id);
           expect(target, id).not.toBeNull();
@@ -140,6 +147,8 @@ describe('PolicySettings (P4-7 PR 5a, read-only)', () => {
       }
       unmount();
     }
+    // precondition: both kinds of row occur (base 1 + denied 2 + ignored 3 disabled of 12)
+    expect([disabled, enabled]).toEqual([6, 6]);
   });
 
   describe.each([
@@ -148,14 +157,12 @@ describe('PolicySettings (P4-7 PR 5a, read-only)', () => {
       deny: 'Denied by your rule no-edit; edit policy.json to change it.',
       allow: 'Allowed by your rule my-allow; edit policy.json to change it',
       notManaged: 'This setting is not managed by this screen; edit policy.json to change it.',
-      viewOnly: 'This version only shows these settings; changing them here is not available yet.',
     }],
     ['zh-TW', {
       file: 'policy.json 無法正常讀取，所以這裡不能變更任何設定。',
       deny: '被你的規則 no-edit 拒絕；要改請編輯 policy.json。',
       allow: '由你的規則 my-allow 允許；要改請編輯 policy.json',
       notManaged: '這項設定不由這個畫面管理；要改請編輯 policy.json。',
-      viewOnly: '這個版本只顯示這些設定，還不能在這裡變更。',
     }],
   ] as const)('reason text in %s', (locale, r) => {
     const described = (cls: string) => {
@@ -174,9 +181,6 @@ describe('PolicySettings (P4-7 PR 5a, read-only)', () => {
       unmount();
       await mount(broken('ignored', 'parse'), locale);
       for (const cls of ['read_only', 'workspace_edit', 'command']) expect(described(cls)).toBe(r.file);
-      unmount();
-      await mount(baseView(), locale);
-      expect(described('read_only')).toBe(r.viewOnly);
     });
 
     it('a broken file outranks a Deny rule', async () => {
@@ -206,10 +210,10 @@ describe('PolicySettings (P4-7 PR 5a, read-only)', () => {
     expect(switches()).toHaveLength(0);
   });
 
-  it('the reason text names your rule, the broken file, or the read-only version', async () => {
+  it('a switch that can be used has no reason text; one held by your rule names it', async () => {
     await mount(baseView());
     const reason = (cls: string) => container!.querySelector(`[data-policy-row="${cls}"] [data-reason]`)?.textContent;
-    expect(reason('read_only')).toBe('This version only shows these settings; changing them here is not available yet.');
+    expect(reason('read_only')).toBeUndefined();
     expect(reason('command')).toBe('Allowed by your rule my-allow; edit policy.json to change it');
   });
 
@@ -473,6 +477,387 @@ describe('PolicySettings (P4-7 PR 5a, read-only)', () => {
       expect(container!.querySelectorAll('[data-policy-other]')).toHaveLength(10);
       expect(text()).not.toMatch(/full access|skip confirm|完全權限|略過確認/i);
       expect(text()).not.toMatch(/\btiers?\b|層級/i);
+    });
+  });
+});
+
+const catalog = (locale: Locale) => catalogs[locale] as Readonly<Record<string, string>>;
+type SaveArgs = { toggles: { class: string; auto: boolean }[]; digest: string; confirmLoosen: string[] };
+type Reply = (args: SaveArgs) => Promise<unknown>;
+
+/** All three switches ask; `digest-0`. */
+const allAsk = () => viewWith(v => {
+  v.digest = 'digest-0';
+  for (const cls of ['read_only', 'workspace_edit', 'command']) Object.assign(setting(v, cls), { state: 'ask', ui_managed: false, rule_ids: [] });
+});
+const uiOn = (v: PolicySettingsView, cls: string) => { Object.assign(setting(v, cls), { state: 'auto', ui_managed: true, rule_ids: [] }); return v; };
+
+describe('PolicySettings saves (P4-7 PR 5b)', () => {
+  let saves: SaveArgs[];
+  let loads: number;
+  let stored: PolicySettingsView;
+
+  /** A backend that applies the toggles and returns a new digest, unless `reply` answers. */
+  async function mountSaving(view: PolicySettingsView, options: { reply?: Reply; locale?: Locale; settings?: () => void } = {}) {
+    saves = [];
+    loads = 0;
+    stored = view;
+    internals.__TAURI_INTERNALS__ = {};
+    tauri.invoke.mockReset();
+    tauri.invoke.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === 'policy_settings_load') { loads += 1; return structuredClone(stored); }
+      if (command !== 'policy_settings_save') throw new Error(`unexpected ${command}`);
+      const sent = args as SaveArgs;
+      saves.push(structuredClone(sent));
+      if (options.reply) return options.reply(sent);
+      return applied(sent);
+    });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    const node = options.settings ? <SettingsView initialSection="approvals" onClose={options.settings}/> : <PolicySettings/>;
+    await act(async () => root?.render(<LanguageProvider locale={options.locale ?? 'en-US'}>{node}</LanguageProvider>));
+  }
+  function applied(args: SaveArgs): PolicySettingsView {
+    stored = structuredClone(stored);
+    stored.digest = `digest-${saves.length}`;
+    for (const t of args.toggles) Object.assign(setting(stored, t.class), { state: t.auto ? 'auto' : 'ask', ui_managed: t.auto, rule_ids: [] });
+    return structuredClone(stored);
+  }
+  const sw = (cls: string) => container!.querySelector<HTMLInputElement>(`[data-policy-row="${cls}"] input`)!;
+  const dialog = () => container!.querySelector<HTMLElement>('[role="dialog"][aria-labelledby]:not([data-settings-view])');
+  const inDialog = (name: string) => [...dialog()!.querySelectorAll('button')].find(b => b.textContent === name)!;
+  const understand = () => dialog()!.querySelector<HTMLInputElement>('input[type="checkbox"]');
+  const alerts = () => [...container!.querySelectorAll<HTMLElement>('[role="alert"]')];
+  const click = async (el: HTMLElement) => { await act(async () => { el.focus(); el.click(); }); };
+  const key = async (target: EventTarget, name: string) => { await act(async () => { target.dispatchEvent(new KeyboardEvent('keydown', { key: name, bubbles: true, cancelable: true })); }); };
+  const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 5)); });
+  /** `focus()` calls, because jsdom keeps focus on a control that becomes disabled and so hides a missing call. */
+  function spyFocus() {
+    const focused: Element[] = [];
+    const real = HTMLElement.prototype.focus;
+    const spy = vi.spyOn(HTMLElement.prototype, 'focus').mockImplementation(function (this: HTMLElement, o?: FocusOptions) { focused.push(this); real.call(this, o); });
+    return { focused, restore: () => spy.mockRestore() };
+  }
+
+  it('enables a switch only by the rule of §5 PR 5a step 3', async () => {
+    const hand = viewWith(v => {
+      Object.assign(setting(v, 'read_only'), { state: 'denied_by_rule', ui_managed: false, rule_ids: ['no-read'] });
+      Object.assign(setting(v, 'workspace_edit'), { state: 'auto', ui_managed: true, rule_ids: ['mine'] });
+      Object.assign(setting(v, 'command'), { state: 'auto', ui_managed: true, rule_ids: [] });
+    });
+    const table: [string, PolicySettingsView, boolean[]][] = [
+      ['loaded, ask', allAsk(), [true, true, true]],
+      ['absent, ask', absentView(), [true, true, true]],
+      ['loaded, denied / hand allow / ui', hand, [false, false, true]],
+      ['deny_rules_only', broken('deny_rules_only', 'parse'), [false, false, false]],
+      ['ignored', broken('ignored', 'parse'), [false, false, false]],
+    ];
+    for (const [name, view, enabled] of table) {
+      await mountSaving(view);
+      expect(switches().map(s => !s.disabled), name).toEqual(enabled);
+      for (const s of switches()) if (s.disabled) await click(s);
+      expect(saves, name).toEqual([]);
+      expect(dialog(), name).toBeNull();
+      unmount();
+    }
+  });
+
+  it.each(['read_only', 'workspace_edit', 'command'])('turning %s on asks first and sends confirmLoosen for exactly that class', async cls => {
+    await mountSaving(allAsk());
+    await click(sw(cls));
+    expect(dialog()?.getAttribute('aria-modal')).toBe('true');
+    expect(document.getElementById(dialog()!.getAttribute('aria-labelledby')!)?.textContent).toBe(`Auto-approve “${catalog('en-US')[`approvals.class.${cls}`]}”?`);
+    expect(sw(cls).checked, 'nothing changed yet').toBe(false);
+    expect(saves).toEqual([]);
+    await click(inDialog('Allow'));
+    expect(tauri.invoke.mock.calls.filter(c => c[0] === 'policy_settings_save')).toEqual([
+      ['policy_settings_save', { toggles: [{ class: cls, auto: true }], digest: 'digest-0', confirmLoosen: [cls] }],
+    ]);
+    expect(dialog()).toBeNull();
+    expect(sw(cls).checked).toBe(true);
+    expect(alerts()).toHaveLength(0);
+    await settle();
+    expect(document.activeElement).toBe(sw(cls));
+  });
+
+  it('focus starts on Cancel, so Enter does not confirm; Cancel sends nothing', async () => {
+    await mountSaving(allAsk());
+    await click(sw('command'));
+    expect(document.activeElement).toBe(inDialog('Cancel'));
+    await key(document.activeElement!, 'Enter');
+    expect(saves).toEqual([]);
+    await click(inDialog('Cancel'));
+    expect(dialog()).toBeNull();
+    expect(saves).toEqual([]);
+    expect(sw('command').checked).toBe(false);
+  });
+
+  it('Escape closes only the dialog and gives focus back to the switch, also with focus on body', async () => {
+    const closed = vi.fn();
+    for (const fromBody of [false, true]) {
+      await mountSaving(allAsk(), { settings: closed });
+      await click(sw('command'));
+      expect(dialog()).not.toBeNull();
+      if (fromBody) {
+        await act(async () => (document.activeElement as HTMLElement).blur());
+        expect(document.activeElement).toBe(document.body);
+      }
+      await key(document.activeElement!, 'Escape');
+      expect(dialog()).toBeNull();
+      expect(closed).not.toHaveBeenCalled();
+      expect(container!.querySelector('[data-settings-view]')).not.toBeNull();
+      await settle();
+      expect(document.activeElement).toBe(sw('command'));
+      expect(saves).toEqual([]);
+      unmount();
+    }
+    // precondition: without the dialog the same key does close Settings
+    await mountSaving(allAsk(), { settings: closed });
+    await key(document.body, 'Escape');
+    expect(closed).toHaveBeenCalledTimes(1);
+  });
+
+  it('while an Allow is pending Escape does nothing and a second Allow is not sent', async () => {
+    const closed = vi.fn();
+    let finish: (v: unknown) => void = () => undefined;
+    await mountSaving(allAsk(), { settings: closed, reply: () => new Promise(resolve => { finish = resolve; }) });
+    await click(sw('command'));
+    const allow = inDialog('Allow');
+    await act(async () => { allow.click(); allow.click(); });
+    expect(saves).toHaveLength(1);
+    expect(dialog()!.textContent).toContain('Saving…');
+    expect(allow.disabled).toBe(true);
+    await key(dialog()!, 'Escape');
+    await act(async () => (document.activeElement as HTMLElement).blur());
+    await key(document.body, 'Escape');
+    expect(dialog()).not.toBeNull();
+    expect(closed).not.toHaveBeenCalled();
+    await act(async () => finish(applied(saves[0]!)));
+    expect(dialog()).toBeNull();
+    expect(sw('command').checked).toBe(true);
+  });
+
+  it('turning a switch off sends at once with an empty confirmLoosen', async () => {
+    await mountSaving(uiOn(allAsk(), 'command'));
+    await click(sw('command'));
+    expect(dialog()).toBeNull();
+    expect(saves).toEqual([{ toggles: [{ class: 'command', auto: false }], digest: 'digest-0', confirmLoosen: [] }]);
+    expect(sw('command').checked).toBe(false);
+  });
+
+  it('every save sends the digest of the last view received', async () => {
+    await mountSaving(uiOn(uiOn(allAsk(), 'command'), 'read_only'));
+    await click(sw('command'));
+    await click(sw('read_only'));
+    await click(sw('workspace_edit'));
+    await click(inDialog('Allow'));
+    expect(saves.map(s => s.digest)).toEqual(['digest-0', 'digest-1', 'digest-2']);
+    expect(loads).toBe(1);
+  });
+
+  it('while a save is pending every switch is aria-disabled, keeps focus and sends nothing', async () => {
+    let finish: (v: unknown) => void = () => undefined;
+    await mountSaving(uiOn(uiOn(allAsk(), 'command'), 'read_only'), { reply: () => new Promise(resolve => { finish = resolve; }) });
+    expect(switches().map(s => s.hasAttribute('aria-disabled'))).toEqual([false, false, false]);
+    await act(async () => { sw('command').focus(); sw('command').click(); sw('read_only').click(); });
+    expect(saves).toHaveLength(1);
+    for (const s of switches()) {
+      expect(s.getAttribute('aria-disabled')).toBe('true');
+      expect(s.disabled).toBe(false);
+      expect(document.getElementById(s.getAttribute('aria-describedby')!.split(' ')[0]!)?.textContent).toBe('Saving…');
+    }
+    expect(document.activeElement).toBe(sw('command'));
+    await click(sw('read_only'));
+    await click(sw('workspace_edit'));
+    expect(saves).toHaveLength(1);
+    expect(dialog()).toBeNull();
+    expect(sw('command').checked, 'the old state until the backend answers').toBe(true);
+    await act(async () => finish(applied(saves[0]!)));
+    expect(sw('command').checked).toBe(false);
+    expect(switches().some(s => s.hasAttribute('aria-disabled'))).toBe(false);
+  });
+
+  describe.each(['en-US', 'zh-TW'] as const)('workspace_edit with command in %s', locale => {
+    const t = (k: string) => catalog(locale)[k]!;
+
+    it.each([['workspace_edit', 'command'], ['command', 'workspace_edit']])('turning %s on while %s is on needs a second check', async (cls, other) => {
+      await mountSaving(uiOn(allAsk(), other), { locale });
+      await click(sw(cls));
+      const warning = dialog()!.querySelector('[data-policy-both]')!;
+      expect(warning.textContent).toContain(t('approvals.class.workspace_edit'));
+      expect(warning.textContent).toContain(t('approvals.class.command'));
+      expect(warning.textContent).not.toMatch(/[{}]/);
+      expect(text()).not.toMatch(/full access|skip confirm|完全權限|略過確認/i);
+      const allow = inDialog(t('approvals.confirm.allow'));
+      expect(allow.disabled).toBe(true);
+      await click(allow);
+      expect(saves).toEqual([]);
+      await click(understand()!);
+      expect(allow.disabled).toBe(false);
+      await click(allow);
+      expect(saves).toEqual([{ toggles: [{ class: cls, auto: true }], digest: 'digest-0', confirmLoosen: [cls] }]);
+    });
+
+    it.each([['read_only', 'command'], ['command', 'read_only'], ['command', null]])('turning %s on with only %s on needs none', async (cls, other) => {
+      await mountSaving(other === null ? allAsk() : uiOn(allAsk(), other), { locale });
+      await click(sw(cls));
+      expect(dialog()!.querySelector('[data-policy-both]')).toBeNull();
+      expect(understand()).toBeNull();
+      expect(inDialog(t('approvals.confirm.allow')).disabled).toBe(false);
+    });
+  });
+
+  it('a hand-written Allow of the other class also triggers the second check', async () => {
+    const view = allAsk();
+    Object.assign(setting(view, 'command'), { state: 'auto', ui_managed: false, rule_ids: ['my-allow'] });
+    await mountSaving(view);
+    await click(sw('workspace_edit'));
+    expect(understand()).not.toBeNull();
+    expect(inDialog('Allow').disabled).toBe(true);
+  });
+
+  it('the dialog shows the warning text of the class it turns on, and that running tasks are included', async () => {
+    await mountSaving(allAsk());
+    await click(sw('command'));
+    expect(dialog()!.textContent).toContain(catalog('en-US')['approvals.row.command']);
+    expect(dialog()!.textContent).toContain('tasks that are already running');
+  });
+
+  describe('failures', () => {
+    const refuse = (code: string, message = 'raw backend text'): Reply => () => Promise.reject({ code, message });
+    const RETRY = ['starting', 'startup_failed', 'policy_write_failed'];
+    const HAND_EDIT = ['policy_file_invalid', 'policy_unknown_fields', 'policy_reserved_id', 'class_has_hand_written_rule', 'policy_too_many_rules'];
+
+    it('a failed Allow keeps the dialog open with one focused alert; Cancel then offers Reload', async () => {
+      await mountSaving(allAsk(), { reply: refuse('policy_changed_on_disk') });
+      await click(sw('command'));
+      const spy = spyFocus();
+      await act(async () => inDialog('Allow').click());
+      spy.restore();
+      expect(alerts()).toHaveLength(1);
+      expect(dialog()!.contains(alerts()[0]!)).toBe(true);
+      expect(alerts()[0]!.textContent).toBe('policy.json was changed outside AgentDock. Reload to see the current rules.');
+      expect(spy.focused).toContain(alerts()[0]);
+      expect(document.activeElement).toBe(alerts()[0]);
+      expect(inDialog('Allow').disabled, 'the stale digest is not sent again').toBe(true);
+      expect(sw('command').checked).toBe(false);
+      await key(alerts()[0]!, 'Escape');
+      expect(dialog()).toBeNull();
+      await settle();
+      expect(document.activeElement).toBe(sw('command'));
+      expect(alerts()).toHaveLength(1);
+      expect(button('Try again')).toBeUndefined();
+      expect([saves.length, loads]).toEqual([1, 1]);
+      stored = uiOn(allAsk(), 'read_only');
+      stored.digest = 'outside';
+      await click(button('Reload')!);
+      expect([saves.length, loads]).toEqual([1, 2]);
+      expect(alerts()).toHaveLength(0);
+      expect(sw('read_only').checked).toBe(true);
+      await click(sw('read_only'));
+      expect(saves[1]!.digest).toBe('outside');
+    });
+
+    it('a write failure can be confirmed again in the dialog', async () => {
+      let fail = true;
+      await mountSaving(allAsk(), { reply: args => fail ? Promise.reject({ code: 'policy_write_failed', message: 'x' }) : Promise.resolve(applied(args)) });
+      await click(sw('command'));
+      await click(inDialog('Allow'));
+      expect(alerts()).toHaveLength(1);
+      fail = false;
+      await click(inDialog('Allow'));
+      expect(saves).toHaveLength(2);
+      expect(saves[1]).toEqual(saves[0]);
+      expect(dialog()).toBeNull();
+      expect(alerts()).toHaveLength(0);
+      expect(sw('command').checked).toBe(true);
+    });
+
+    it('a failed switch-off focuses its alert, and Try again sends the same request', async () => {
+      let fail = true;
+      await mountSaving(uiOn(allAsk(), 'command'), { reply: args => fail ? Promise.reject({ code: 'policy_write_failed', message: 'x' }) : Promise.resolve(applied(args)) });
+      const spy = spyFocus();
+      await click(sw('command'));
+      spy.restore();
+      expect(dialog()).toBeNull();
+      expect(alerts()).toHaveLength(1);
+      expect(spy.focused).toContain(alerts()[0]);
+      expect(document.activeElement).toBe(alerts()[0]);
+      expect(sw('command').checked).toBe(true);
+      fail = false;
+      await click(button('Try again')!);
+      expect(saves).toHaveLength(2);
+      expect(saves[1]).toEqual({ toggles: [{ class: 'command', auto: false }], digest: 'digest-0', confirmLoosen: [] });
+      expect(sw('command').checked).toBe(false);
+      expect(alerts()).toHaveLength(0);
+      expect(document.activeElement).toBe(sw('command'));
+    });
+
+    it('after a failed Allow is cancelled the page never offers to turn it on without the dialog', async () => {
+      await mountSaving(allAsk(), { reply: refuse('policy_write_failed') });
+      await click(sw('command'));
+      await click(inDialog('Allow'));
+      await click(inDialog('Cancel'));
+      expect(alerts()).toHaveLength(1);
+      expect(button('Reload')).toBeDefined();
+      expect(button('Try again')).toBeUndefined();
+    });
+
+    it('a rejection that is not an IPC code, or an answer of the wrong shape, shows the generic error', async () => {
+      const generic = 'Could not save. Reload to see the current rules.';
+      for (const reply of [() => Promise.reject(new Error('boom')), refuse('not_a_policy_code'), () => Promise.resolve({ file_state: 'loaded' })] as Reply[]) {
+        await mountSaving(allAsk(), { reply });
+        await click(sw('command'));
+        await click(inDialog('Allow'));
+        expect(alerts().map(a => a.textContent)).toEqual([generic]);
+        expect(dialog()!.contains(alerts()[0]!)).toBe(true);
+        expect(inDialog('Allow').disabled).toBe(true);
+        unmount();
+        await mountSaving(uiOn(allAsk(), 'command'), { reply });
+        await click(sw('command'));
+        expect(alerts().map(a => a.textContent)).toEqual([generic]);
+        expect(button('Reload')).toBeDefined();
+        expect(button('Try again')).toBeUndefined();
+        unmount();
+      }
+    });
+
+    it.each(['en-US', 'zh-TW'] as const)('every code has its own text and exit in %s', async locale => {
+      const t = (k: string) => catalog(locale)[k]!;
+      const seen = new Set<string>();
+      expect(POLICY_SETTINGS_ERROR_CODES).toHaveLength(12);
+      for (const code of POLICY_SETTINGS_ERROR_CODES) {
+        await mountSaving(uiOn(allAsk(), 'command'), { reply: refuse(code, 'rules[2].scope'), locale });
+        await click(sw('command'));
+        const shown = alerts()[0]!.querySelector('p')!.textContent!;
+        expect(shown, code).toMatch(/\S/);
+        expect(shown).not.toMatch(/[{}]/);
+        expect(shown).not.toBe(t('approvals.saveError.unknown'));
+        if (code.includes('_')) expect(shown).not.toContain(code);
+        if (locale === 'zh-TW') expect(shown).toMatch(/[\u4e00-\u9fff]/);
+        seen.add(shown);
+        expect(alerts()[0]!.textContent!.includes('rules[2].scope'), `${code} detail`).toBe(code === 'policy_unknown_fields' || code === 'policy_reserved_id');
+        expect(button(t('approvals.reload')), code).toBeDefined();
+        expect(button(t('approvals.saveRetry')) !== undefined, `${code} retry`).toBe(RETRY.includes(code));
+        expect(button(t('approvals.copyPath')) !== undefined, `${code} copy path`).toBe(HAND_EDIT.includes(code));
+        expect(container!.querySelector('[data-save-failure] code')?.textContent, code).toBe(HAND_EDIT.includes(code) ? 'C:\\app data\\policy.json' : undefined);
+        unmount();
+      }
+      expect(seen.size).toBe(12);
+    });
+
+    it('an answer after the screen is gone changes nothing', async () => {
+      let finish: (v: unknown) => void = () => undefined;
+      await mountSaving(uiOn(allAsk(), 'command'), { reply: () => new Promise(resolve => { finish = resolve; }) });
+      await click(sw('command'));
+      const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      unmount();
+      await act(async () => finish(applied(saves[0]!)));
+      expect(errors).not.toHaveBeenCalled();
+      errors.mockRestore();
+      await mount(stored);
+      expect(switches()[2]!.checked).toBe(false);
     });
   });
 });

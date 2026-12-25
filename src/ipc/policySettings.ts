@@ -100,7 +100,8 @@ export async function policySettingsLoad(): Promise<PolicySettingsView> {
   return result;
 }
 
-export type PolicySettingsSaveResult = { ok: true; value: PolicySettingsView } | { ok: false; error: PolicySettingsErrorCode };
+/** `message` is `PolicyEditError`'s `Display`: a key path, a rule id or a class name, never file content. */
+export type PolicySettingsSaveResult = { ok: true; value: PolicySettingsView } | { ok: false; error: PolicySettingsErrorCode; message?: string };
 
 /**
  * Saves toggles against `digest`; `confirmLoosen` is camelCase on the wire (a snake_case key is refused). A code of
@@ -113,7 +114,10 @@ export async function policySettingsSave(toggles: ClassToggle[], digest: string,
     result = await invoke('policy_settings_save', { toggles, digest, confirmLoosen });
   } catch (err) {
     const code = ipcErrorCode(err);
-    if (has(POLICY_SETTINGS_ERROR_CODES, code)) return { ok: false, error: code };
+    if (has(POLICY_SETTINGS_ERROR_CODES, code)) {
+      const message = (err as { message?: unknown }).message;
+      return { ok: false, error: code, ...(typeof message === 'string' ? { message } : {}) };
+    }
     throw err;
   }
   if (!isPolicySettingsView(result)) throw new Error('policy_settings_save returned an unexpected shape');

@@ -132,8 +132,10 @@ describe('policy settings IPC (P4-7 PR 4)', () => {
     it('save_returns_ok_false_for_a_known_code_and_throws_for_anything_else', async () => {
       for (const code of POLICY_SETTINGS_ERROR_CODES) {
         tauri.invoke.mockRejectedValueOnce({ code, message: 'x' });
-        await expect(policySettingsSave([], 'd1', [])).resolves.toEqual({ ok: false, error: code });
+        await expect(policySettingsSave([], 'd1', [])).resolves.toEqual({ ok: false, error: code, message: 'x' });
       }
+      tauri.invoke.mockRejectedValueOnce({ code: 'policy_write_failed', message: 5 });
+      await expect(policySettingsSave([], 'd1', [])).resolves.toEqual({ ok: false, error: 'policy_write_failed' });
       const unknown = { code: 'not_a_policy_code', message: 'x' };
       tauri.invoke.mockRejectedValueOnce(unknown);
       await expect(policySettingsSave([], 'd1', [])).rejects.toBe(unknown);
