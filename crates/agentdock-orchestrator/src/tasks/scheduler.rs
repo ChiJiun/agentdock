@@ -180,9 +180,10 @@ impl TaskService {
         }
     }
 
-    /// One scheduler step: counts the tasks in `preparing` … `ci` and, for each free slot of
-    /// `max_parallel_tasks`, moves the oldest `queued` task to `preparing` (T02, orchestrator,
-    /// committed before anything is prepared) and starts its preparation.
+    /// One scheduler step: starts and ends the CI watches (`ci_watcher.rs`), then counts the tasks
+    /// in `preparing` … `ci` and, for each free slot of `max_parallel_tasks`, moves the oldest
+    /// `queued` task to `preparing` (T02, orchestrator, committed before anything is prepared) and
+    /// starts its preparation.
     pub async fn tick(&self) -> Result<(), TaskError> {
         let _serial = self.inner.tick_lock.lock().await;
         if self.inner.scheduling_held.load(Ordering::SeqCst) {
@@ -190,6 +191,7 @@ impl TaskService {
         }
         let store = Arc::clone(&self.inner.deps.store);
         let rows = blocking(move || Ok(store.tasks()?)).await?;
+        self.sync_ci_watches(&rows).await;
         let active = rows.iter().filter(|r| is_active(r.state)).count();
         let free = usize::from(self.inner.settings.max_parallel_tasks).saturating_sub(active);
         let queued = rows.into_iter().filter(|r| r.state == TaskState::Queued);

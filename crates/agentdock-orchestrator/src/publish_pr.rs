@@ -37,8 +37,8 @@ use agentdock_core::{
 use agentdock_integrations::git::write::{remote_exists, remote_url, WriteError};
 use agentdock_integrations::git::Git;
 use agentdock_integrations::github::read::{
-    check_repo_name, default_branch, parse_created_pr_url, pr_head, pr_lookup_by_head, PrRef,
-    PrState,
+    check_repo_name, ci_for_pr, default_branch, parse_created_pr_url, pr_head, pr_lookup_by_head,
+    CiSnapshot, PrRef, PrState,
 };
 use agentdock_integrations::github::shapes::GhRequest;
 use agentdock_integrations::github::{Gh, GhError, GitHubRepo};
@@ -283,6 +283,16 @@ impl PublishBasis {
             github_unavailable,
         }
     }
+}
+
+/// What one read of the pull request's CI found ([`PublishService::read_ci`]).
+pub(crate) enum CiRead {
+    Snapshot(CiSnapshot),
+    /// The pull request is not at the pushed commit. `found` is empty when its head could not be
+    /// read.
+    HeadChanged {
+        found: String,
+    },
 }
 
 /// `tasks.pr_round_start_seq`: the `seq` of the task's latest T28. `None` also for no task.
@@ -679,6 +689,35 @@ impl PublishService {
             Err(_) => basis.evidence(task_repo, None, true),
         };
         Ok((basis, evidence))
+    }
+
+    /// The CI checks of the task's recorded pull request for the commit of this round's push:
+    /// never for the head GitHub reports. Reads only (store, `gh`) and holds no lock. Any error
+    /// means that CI could not be read now and says nothing about CI.
+    pub(crate) async fn read_ci(&self, task: &TaskId) -> Result<CiRead, PublishError> {
+        let access = self.github()?;
+        let row = self.row(task).await?;
+        let (_, wt) = self.worktree(&row).await?;
+        let (store, id) = (Arc::clone(&self.store), task.clone());
+        let basis = blocking(move || Ok(store.transact(|tx| publish_basis(tx, &id))?)).await?;
+        let (_, head) = basis.push.ok_or(PublishError::NotPushed)?;
+        let url = basis.pr_url.ok_or(PublishError::EarlierPrUnreadable)?;
+        let (repo, number) = parse_recorded(&url).ok_or(PublishError::EarlierPrUnreadable)?;
+        let (gh, env) = (&access.gh, &access.host_env);
+        match ci_for_pr(gh, &wt, &repo, number, &head, env).await {
+            Ok(snapshot) => Ok(CiRead::Snapshot(snapshot)),
+            Err(GhError::HeadChanged) => match pr_head(gh, &wt, &repo, number, env).await {
+                // Back at the pushed commit: the answers disagree, so nothing is known yet.
+                Ok(pr) if pr.head_sha.eq_ignore_ascii_case(&head) => {
+                    Err(GhError::HeadChanged.into())
+                }
+                Ok(pr) => Ok(CiRead::HeadChanged { found: pr.head_sha }),
+                Err(_) => Ok(CiRead::HeadChanged {
+                    found: String::new(),
+                }),
+            },
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Everything `create_pr` checks before the Rule 5 gate; writes nothing.

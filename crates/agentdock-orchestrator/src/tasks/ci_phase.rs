@@ -4,14 +4,17 @@
 //! service. `pr_ci_flow` routes statuses into P8-3 phase-exit plans while [`CiEventPlan`]
 //! values remain the later event writer's input; agent text never becomes CI evidence.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use agentdock_core::payload::check::CheckFinishState;
+use agentdock_core::redact::Redactor;
 use agentdock_core::CheckId;
 use agentdock_integrations::github::read::{ci_for_pr, CiBucket, CiCheck, CiSnapshot, CiVerdict};
 use agentdock_integrations::github::{Gh, GhError, GitHubRepo};
 use agentdock_policy::path_scope::ScopedPath;
+
+use crate::bound::bound_within;
 
 pub const CI_POLL: Duration = Duration::from_secs(30);
 pub const CI_POLL_MAX: Duration = Duration::from_secs(300);
@@ -103,6 +106,11 @@ impl CiFlowState {
 
     pub fn is_stopped(&self) -> bool {
         self.stopped
+    }
+
+    /// Reads again after a changed head stopped the flow; the head may be the expected one by now.
+    pub fn resume(&mut self) {
+        self.stopped = false;
     }
 
     pub fn known(&self) -> &BTreeMap<String, KnownCheck> {
@@ -208,6 +216,11 @@ impl CiFlowState {
                 decision: CiDecision::None,
             };
         }
+        self.observe_unavailable()
+    }
+
+    /// CI could not be read, whatever the reason.
+    pub fn observe_unavailable(&mut self) -> CiObservation {
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         CiObservation {
             status: CiStatus::Unavailable {
@@ -239,6 +252,12 @@ pub fn diff_ci_checks(
     let mut plans = Vec::new();
     for (key, check) in merged(&snapshot.checks) {
         if check.bucket == CiBucket::Skipping {
+            // Never `passed`: a skipped run is no evidence (PRL-6). The contract has no state for
+            // it, and a check left `running` could never end.
+            if known.get(&key).is_some_and(|k| !k.finished) {
+                let state = CheckFinishState::Cancelled;
+                plans.push(CiEventPlan::Finish { key, state });
+            }
             continue;
         }
         let finish = terminal_state(check.bucket);
@@ -293,18 +312,67 @@ fn terminal_state(bucket: CiBucket) -> Option<CheckFinishState> {
     }
 }
 
+/// Every check has ended and at least one failed; cancelled ones alone are no reason to send the
+/// task back. Read from the rows as `gh` gave them: one label can stand for a failed and a pending
+/// row.
+pub fn wants_repair(snapshot: &CiSnapshot) -> bool {
+    let any = |bucket| snapshot.checks.iter().any(|c| c.bucket == bucket);
+    any(CiBucket::Fail) && !any(CiBucket::Pending)
+}
+
 /// Longest `CheckStartedPayload.name` in `agentdock.schema.json`.
 const MAX_LABEL_CHARS: usize = 256;
+/// The schema takes no empty name; GitHub's API takes a blank one.
+const UNNAMED: &str = "(unnamed)";
+
+fn full_label(check: &CiCheck) -> String {
+    let name = match check.name.trim() {
+        "" => UNNAMED,
+        _ => &check.name,
+    };
+    match &check.workflow {
+        Some(workflow) if !workflow.is_empty() => format!("{workflow} / {name}"),
+        _ => name.to_owned(),
+    }
+}
 
 /// `workflow / name`, or the name alone: both the key of a check and its recorded name, so the
 /// known checks can be rebuilt from the store. Labels that become equal (cut, or a `/` in a name)
 /// are one check, whose worst row counts.
 pub(crate) fn check_label(check: &CiCheck) -> String {
-    let label = match &check.workflow {
-        Some(workflow) if !workflow.is_empty() => format!("{workflow} / {}", check.name),
-        _ => check.name.clone(),
+    full_label(check).chars().take(MAX_LABEL_CHARS).collect()
+}
+
+/// `snapshot` as it may be stored and shown, and the redaction rules that fired. Each row becomes
+/// its redacted label (whole, then cut) and no workflow, **before** anything is compared by label:
+/// the key of a check stays the name the store holds. A link that held a secret leads nowhere
+/// without it and is dropped.
+pub(crate) fn redacted_snapshot(
+    snapshot: &CiSnapshot,
+    redactor: &Redactor,
+) -> (CiSnapshot, BTreeSet<String>) {
+    let mut rules = BTreeSet::new();
+    let mut redact = |text: &str| {
+        let red = redactor.redact_text(text);
+        rules.extend(red.applied.iter().map(|r| r.as_str().to_owned()));
+        red.value
     };
-    label.chars().take(MAX_LABEL_CHARS).collect()
+    let checks = snapshot
+        .checks
+        .iter()
+        .map(|check| CiCheck {
+            name: bound_within(&redact(&full_label(check)), MAX_LABEL_CHARS).0,
+            workflow: None,
+            bucket: check.bucket,
+            link: check.link.clone().filter(|link| redact(link) == *link),
+        })
+        .collect();
+    let clean = CiSnapshot {
+        head_sha: snapshot.head_sha.clone(),
+        checks,
+        verdict: snapshot.verdict,
+    };
+    (clean, rules)
 }
 
 /// One row per label, the worst bucket wins. `gh` lists a workflow triggered by both `push` and
@@ -440,6 +508,131 @@ mod tests {
             ),
         );
         assert!(plans.is_empty());
+    }
+
+    /// GitHub skipped a check that was recorded as running (a job whose condition was false).
+    #[test]
+    fn a_running_check_that_is_skipped_ends_but_never_as_passed() {
+        let skipped = snapshot(
+            vec![check("build", Some("ci"), CiBucket::Skipping)],
+            CiVerdict::NoChecks,
+        );
+        assert_eq!(
+            diff_ci_checks(&known(false), &skipped),
+            [CiEventPlan::Finish {
+                key: "ci / build".to_owned(),
+                state: CheckFinishState::Cancelled,
+            }]
+        );
+        assert!(diff_ci_checks(&known(true), &skipped).is_empty());
+
+        // The other row of the label still counts.
+        for (bucket, state) in [
+            (CiBucket::Fail, Some(CheckFinishState::Failed)),
+            (CiBucket::Pass, Some(CheckFinishState::Passed)),
+            (CiBucket::Pending, None),
+        ] {
+            let rows = vec![
+                check("build", Some("ci"), CiBucket::Skipping),
+                check("build", Some("ci"), bucket),
+            ];
+            let plans = diff_ci_checks(&known(false), &snapshot(rows, CiVerdict::Pending));
+            let ended: Vec<_> = plans
+                .iter()
+                .map(|p| match p {
+                    CiEventPlan::Finish { state, .. } => *state,
+                    CiEventPlan::Start { .. } => panic!("{plans:?}"),
+                })
+                .collect();
+            assert_eq!(ended, Vec::from_iter(state), "{bucket:?}");
+        }
+    }
+
+    #[test]
+    fn wants_repair_waits_for_every_check() {
+        use CiBucket::*;
+        for (buckets, want) in [
+            (&[Fail, Pass][..], true),
+            (&[Fail, Cancel, Skipping], true),
+            (&[Fail, Pending], false),
+            (&[Cancel, Pass], false),
+            (&[Pass], false),
+            (&[], false),
+        ] {
+            let rows = buckets.iter().map(|b| check("build", Some("ci"), *b));
+            let snap = snapshot(rows.collect(), CiVerdict::Failure);
+            assert_eq!(wants_repair(&snap), want, "{buckets:?}");
+        }
+    }
+
+    #[test]
+    fn a_blank_name_gets_one_the_schema_takes() {
+        for (name, workflow, label) in [
+            ("", None, "(unnamed)"),
+            ("", Some(""), "(unnamed)"),
+            (" ", None, "(unnamed)"),
+            ("", Some("ci"), "ci / (unnamed)"),
+        ] {
+            let blank = check(name, workflow, CiBucket::Pending);
+            assert_eq!(check_label(&blank), label);
+            let (clean, _) = redacted_snapshot(
+                &snapshot(vec![blank], CiVerdict::Pending),
+                &Redactor::new(&[], &[]),
+            );
+            assert_eq!(check_label(&clean.checks[0]), label);
+        }
+    }
+
+    #[test]
+    fn a_redacted_snapshot_keeps_no_secret_and_one_label_per_check() {
+        let token = format!("ghp_{}", "0".repeat(36));
+        // Known secrets that lie across `workflow / name` and across the cut at 256 characters.
+        let across = "deploy / to-production-7".to_owned();
+        let late = "late-known-secret".to_owned();
+        let redactor = Redactor::new(&[across, late.clone()], &[]);
+        let mut linked = check(&format!("build {token}"), Some("ci"), CiBucket::Fail);
+        linked.link = Some(format!("https://ci.example/{token}/1"));
+        let cut = check(
+            &format!("{}{late}", "n".repeat(50)),
+            Some(&"w".repeat(195)),
+            CiBucket::Pass,
+        );
+        let raw = snapshot(
+            vec![
+                linked,
+                check("to-production-7", Some("deploy"), CiBucket::Pass),
+                cut,
+            ],
+            CiVerdict::Failure,
+        );
+        let (clean, rules) = redacted_snapshot(&raw, &redactor);
+        let text = format!("{clean:?}");
+        assert!(!text.contains(&token) && !text.contains("to-production-7"));
+        assert!(!text.contains("late-"), "{text}");
+        assert_eq!(
+            Vec::from_iter(&rules),
+            ["github_token", "known_secret"],
+            "the rules are stored with the events"
+        );
+        assert_eq!(clean.checks[0].link, None);
+        assert_eq!(clean.checks[1].link, raw.checks[1].link);
+        assert_eq!(
+            (clean.verdict, &clean.head_sha),
+            (raw.verdict, &raw.head_sha)
+        );
+
+        for started in started_names(&diff_ci_checks(&BTreeMap::new(), &clean)) {
+            assert!(started.chars().count() <= 256);
+            assert!(clean.checks.iter().any(|c| c.name == started), "{started}");
+        }
+        // Two names that differ only in the secret are one check: its worst row counts.
+        let twins = [CiBucket::Pass, CiBucket::Fail].map(|bucket| {
+            let digit = if bucket == CiBucket::Pass { "1" } else { "2" };
+            check(&format!("ghp_{}", digit.repeat(36)), None, bucket)
+        });
+        let (clean, _) = redacted_snapshot(&snapshot(twins.into(), CiVerdict::Failure), &redactor);
+        assert_eq!(failed_names(&clean), ["[REDACTED:github_token]"]);
+        assert_eq!(merged(&clean.checks).len(), 1);
     }
 
     #[test]
@@ -681,5 +874,13 @@ mod tests {
             assert!(matches!(obs.status, CiStatus::Unavailable { .. }));
         }
         assert_eq!(flow.next_poll_delay(), Duration::from_secs(240));
+        flow.observe_unavailable();
+        assert_eq!(flow.next_poll_delay(), CI_POLL_MAX);
+        flow.observe_snapshot(&snapshot(Vec::new(), CiVerdict::NoChecks));
+        assert_eq!(
+            flow.next_poll_delay(),
+            CI_POLL,
+            "one answer ends the outage"
+        );
     }
 }

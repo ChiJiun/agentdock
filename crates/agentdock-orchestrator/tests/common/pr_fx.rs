@@ -60,6 +60,34 @@ pub fn pull(slug: &str, number: u64, state: PrState, head: &str) -> Value {
             "contains": format!("repos/{slug}/pulls/{number}"), "stdout": row.to_string() })
 }
 
+/// The link of every row of [`checks`].
+pub const CHECK_LINK: &str = "https://github.com/o/r/actions/runs/7";
+/// The last argument of a `gh pr checks` call, as [`PrFx::gh_paths`] lists it.
+pub const CHECK_FIELDS: &str = "name,state,bucket,link,workflow";
+
+/// `gh pr checks 12` answering `(workflow, name, bucket)` rows.
+pub fn checks(rows: &[(&str, &str, &str)]) -> Value {
+    let rows: Vec<Value> = rows
+        .iter()
+        .map(|(workflow, name, bucket)| {
+            json!({ "workflow": workflow, "name": name, "bucket": bucket, "link": CHECK_LINK })
+        })
+        .collect();
+    json!({ "argv_prefix": ["pr", "checks", "12"], "stdout": Value::from(rows).to_string() })
+}
+
+/// `gh pr checks 12` of a pull request without checks.
+pub fn no_checks() -> Value {
+    json!({ "argv_prefix": ["pr", "checks", "12"], "exit": 1,
+            "stderr": "no checks reported on the 'task' branch" })
+}
+
+/// `rule` for its first `uses` calls; a later rule answers the others.
+pub fn times(uses: u64, mut rule: Value) -> Value {
+    rule["max_uses"] = json!(uses);
+    rule
+}
+
 /// `rule`, answered only once [`PrFx::let_through`] was called with `file`.
 pub fn held(mut rule: Value, file: &str) -> Value {
     rule["wait_for_file"] = json!(file);
