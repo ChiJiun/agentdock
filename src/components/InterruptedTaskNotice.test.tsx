@@ -6,7 +6,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import fixture from '../../src-tauri/tests/fixtures/ipc/task_view.json';
 import trust from '../../src-tauri/tests/fixtures/ipc/trust_view.json';
-import { InterruptedTaskNotice, REASON_KEYS, REFUSAL_KEYS } from './InterruptedTaskNotice';
+import { InterruptedTaskNotice, NEXT_KEYS, REASON_KEYS, REFUSAL_KEYS } from './InterruptedTaskNotice';
 import { LanguageProvider } from '../i18n/context';
 import type { Locale } from '../i18n/language';
 import { INTERRUPTION_REASONS, RESUME_PHASES, TASK_STATES, type InterruptionReason } from '../ipc/contract';
@@ -25,12 +25,12 @@ function interrupted(reason: InterruptionReason): TaskView {
   return { ...base, state: 'interrupted', interruption: { reason, phase: RESUME_PHASES[0] } };
 }
 
-async function render(task: TaskView, onChanged = vi.fn(), locale: Locale = 'en-US') {
+async function render(task: TaskView, onChanged = vi.fn(), locale: Locale = 'en-US', onOpenSettings?: (section: string) => void) {
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
   await act(async () => {
-    root?.render(<LanguageProvider locale={locale}><InterruptedTaskNotice task={task} onChanged={onChanged}/></LanguageProvider>);
+    root?.render(<LanguageProvider locale={locale}><InterruptedTaskNotice task={task} onChanged={onChanged} onOpenSettings={onOpenSettings}/></LanguageProvider>);
   });
   return { page: container, onChanged };
 }
@@ -143,7 +143,7 @@ describe('InterruptedTaskNotice', () => {
 
   it('no_detail_line_without_detail', async () => {
     const { page } = await render(interrupted('auth_required'));
-    expect([...page.querySelectorAll('p')].map(p => p.textContent)).toEqual(['Interrupted: the agent needs you to sign in.']);
+    expect([...page.querySelectorAll('p')].map(p => p.textContent)).toEqual([catalogs['en-US']['tasks.interrupted.auth_required'], catalogs['en-US']['tasks.interrupted.next.signIn']]);
     expect(page.textContent).not.toContain('Details:');
     expect(button(page, 'Resume task')).toBeDefined();
     expect(button(page, 'Cancel task')).toBeDefined();
@@ -152,7 +152,7 @@ describe('InterruptedTaskNotice', () => {
   it('empty_detail_shows_no_detail_line', async () => {
     const task = interrupted('auth_required');
     const { page } = await render({ ...task, interruption: { ...task.interruption!, detail: '' } });
-    expect([...page.querySelectorAll('p')].map(p => p.textContent)).toEqual(['Interrupted: the agent needs you to sign in.']);
+    expect([...page.querySelectorAll('p')].map(p => p.textContent)).toEqual([catalogs['en-US']['tasks.interrupted.auth_required'], catalogs['en-US']['tasks.interrupted.next.signIn']]);
   });
 
   it('detail_with_placeholder_and_replacement_patterns_is_shown_verbatim', async () => {
@@ -188,6 +188,83 @@ describe('InterruptedTaskNotice', () => {
         expect(await text(auth(other), locale)).toBe(catalog['tasks.interrupted.auth_required']);
       }
     }
+  });
+
+  it('every_reason_written_today_has_a_next_step_below_the_detail', async () => {
+    for (const reason of ['auth_required', 'session_unavailable', 'adapter_disconnected', 'host_crashed'] as const) {
+      for (const locale of ['en-US', 'zh-TW'] as const) {
+        const task = interrupted(reason);
+        const { page } = await render({ ...task, interruption: { ...task.interruption!, detail: '<img src=x>' } }, vi.fn(), locale);
+        const lines = [...page.querySelectorAll('p')].map(p => p.textContent);
+        expect(lines, reason).toHaveLength(3);
+        expect(lines[1]).toContain('<img src=x>');
+        expect(lines[2], `${reason} ${locale}`).toMatch(locale === 'zh-TW' ? /^下一步：/ : /^Next step: /);
+        expect(page.querySelector('img')).toBeNull();
+        act(() => root?.unmount());
+        container?.remove();
+      }
+    }
+  });
+
+  it('in_pr_and_ci_the_next_step_names_check_result_before_resume', async () => {
+    for (const locale of ['en-US', 'zh-TW'] as const) {
+      const texts = catalogs[locale];
+      expect(texts['tasks.interrupted.next.checkFirst']).toContain(texts['pr.check']);
+      for (const phase of RESUME_PHASES) {
+        const { page } = await render({ ...base, state: 'interrupted', interruption: { reason: 'host_crashed', phase } }, vi.fn(), locale);
+        const next = texts['tasks.interrupted.next.hostCrashed'];
+        expect([...page.querySelectorAll('p')].at(-1)!.textContent, phase)
+          .toBe(phase === 'pr' || phase === 'ci' ? `${next} ${texts['tasks.interrupted.next.checkFirst']}` : next);
+        act(() => root?.unmount());
+        container?.remove();
+      }
+    }
+  });
+
+  it('a_failed_session_names_the_usage_limit_and_the_connection_test', () => {
+    expect(NEXT_KEYS.session_unavailable).toBe('tasks.interrupted.next.session');
+    expect(catalogs['zh-TW']['tasks.interrupted.next.session']).toMatch(/額度.*「測試連線」/);
+    expect(catalogs['en-US']['tasks.interrupted.next.session']).toMatch(/usage limit.*"Test connection"/);
+  });
+
+  it('the_settings_button_opens_agents_and_runs_no_command', async () => {
+    const withButton: InterruptionReason[] = ['adapter_disconnected', 'process_crashed', 'auth_required', 'session_unavailable'];
+    for (const reason of INTERRUPTION_REASONS) {
+      const onOpenSettings = vi.fn();
+      const { page } = await render(interrupted(reason), vi.fn(), 'en-US', onOpenSettings);
+      const open = button(page, 'Open Settings → Agents');
+      expect(open !== undefined, reason).toBe(withButton.includes(reason));
+      if (open !== undefined) {
+        await click(open);
+        expect(onOpenSettings.mock.calls).toEqual([['agents']]);
+        expect(tauri.invoke).not.toHaveBeenCalled();
+      }
+      act(() => root?.unmount());
+      container?.remove();
+    }
+  });
+
+  it('a_refused_adapter_shows_no_raw_code_and_one_way_out', async () => {
+    for (const detail of DISPATCH_REFUSALS) {
+      const task = interrupted('auth_required');
+      const { page } = await render({ ...task, interruption: { ...task.interruption!, detail } }, vi.fn(), 'en-US', vi.fn());
+      expect(page.textContent).not.toContain(detail);
+      expect(page.textContent).not.toContain('Details:');
+      expect(page.querySelectorAll('p')).toHaveLength(1);
+      expect(button(page, 'Open Settings → Agents')).toBeDefined();
+      act(() => root?.unmount());
+      container?.remove();
+    }
+  });
+
+  it('the_settings_button_waits_while_a_command_runs', async () => {
+    let finish: () => void = () => undefined;
+    tauri.invoke.mockImplementation(() => new Promise<void>(resolve => { finish = resolve; }));
+    const { page } = await render(interrupted('session_unavailable'), vi.fn(), 'en-US', vi.fn());
+    await click(button(page, 'Resume task'));
+    expect(button(page, 'Open Settings → Agents')!.disabled).toBe(true);
+    await act(async () => { finish(); });
+    expect(button(page, 'Open Settings → Agents')!.disabled).toBe(false);
   });
 
   it('renders_nothing_unless_interrupted', async () => {
@@ -309,7 +386,7 @@ describe('InterruptedTaskNotice', () => {
     tauri.invoke.mockImplementation(() => Promise.reject({ code: errorCode('transition_refused'), message: 'raw' }));
     const { page, onChanged } = await render(interrupted('user_paused'));
     await click(button(page, 'Resume task'));
-    expect(page.querySelector('[role="alert"]')?.textContent).toBe('The task cannot do that in its current state.');
+    expect(page.querySelector('[role="alert"]')?.textContent).toBe('The task cannot do that in its current state; the state may have just changed. Check the task\'s current state.');
     expect(onChanged).not.toHaveBeenCalled();
     expect(button(page, 'Resume task')!.disabled).toBe(false);
   });
@@ -358,12 +435,12 @@ describe('InterruptedTaskNotice', () => {
     await click(button(page, 'Review workspace trust'));
     await click(button(page.querySelector('[role="dialog"]') as HTMLElement, 'Resume task'));
     expect(page.querySelector('[role="dialog"]')).toBeNull();
-    expect(page.querySelector('[role="alert"]')?.textContent).toBe('The task cannot do that in its current state.');
+    expect(page.querySelector('[role="alert"]')?.textContent).toBe('The task cannot do that in its current state; the state may have just changed. Check the task\'s current state.');
     expect(onChanged).not.toHaveBeenCalled();
   });
 
   it('starting_and_startup_failed_have_their_own_text', async () => {
-    for (const [code, text] of [[catalogCode('starting'), 'AgentDock is still starting.'], [catalogCode('startup_failed'), 'AgentDock failed to start; tasks are unavailable.']]) {
+    for (const [code, text] of [[catalogCode('starting'), 'AgentDock is still starting.'], [catalogCode('startup_failed'), 'AgentDock failed to start; tasks are unavailable. Restart it and follow the message at the top.']]) {
       tauri.invoke.mockImplementation(() => Promise.reject({ code, message: 'raw' }));
       const { page } = await render(interrupted('user_paused'));
       await click(button(page, 'Resume task'));

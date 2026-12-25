@@ -504,7 +504,7 @@ describe('reading', () => {
     await show(task());
     status = () => { throw refusal('internal'); };
     await storeChanged();
-    expect(alertText()).toContain('The pull request status could not be read: The task could not be read or changed.');
+    expect(alertText()).toContain('The pull request status could not be read: AgentDock could not read or change the task.');
     expect(text()).toContain(PULL_REQUEST.url);
     expect(button('Check again')!.disabled).toBe(true);
     status = WITH_PR;

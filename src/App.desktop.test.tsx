@@ -328,6 +328,27 @@ describe('desktop shell (Tauri mode)', () => {
     expect(settings.textContent).toContain('Beta repo');
   });
 
+  it('a failed or interrupted task opens the settings section it names, and runs no task command', async () => {
+    data.tasks = [
+      { ...task('f1', 'p1', 'failed', 'Not signed in'), failure: { code: 'auth_required' } },
+      { ...task('f2', 'p1', 'failed', 'Folder gone'), failure: { code: 'repository_unavailable' } },
+      { ...task('i1', 'p1', 'interrupted', 'Agent stopped'), interruption: { reason: 'adapter_disconnected', phase: 'running' } },
+    ];
+    for (const [title, label, section] of [
+      ['Not signed in', 'Open Settings → Agents', 'Agents'],
+      ['Folder gone', 'Open Settings → Projects', 'Projects'],
+      ['Agent stopped', 'Open Settings → Agents', 'Agents'],
+    ] as const) {
+      const page = await render();
+      await click(sidebarTask(page, title));
+      await click(button(page, label));
+      expect(q(page, '[data-settings-view] #settings-section-title')?.textContent, title).toBe(section);
+      act(() => root?.unmount());
+      page.remove();
+    }
+    for (const command of ['task_retry', 'task_resume', 'task_cancel']) expect(calls(command), command).toEqual([]);
+  });
+
   it('the Checks panel link opens Settings → Checks on the project of the task', async () => {
     const page = await render();
     await click(button(page, 'Beta repo'));

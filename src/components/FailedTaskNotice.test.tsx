@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import fixture from '../../src-tauri/tests/fixtures/ipc/task_view.json';
@@ -24,14 +24,14 @@ function code(value: TaskFailureCode): TaskFailureCode {
   return value;
 }
 
-function render(task: TaskView, locale: Locale = 'en-US') {
+function render(task: TaskView, locale: Locale = 'en-US', onOpenSettings?: (section: string) => void) {
   act(() => root?.unmount());
   container?.remove();
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
   act(() => {
-    root?.render(<LanguageProvider locale={locale}><FailedTaskNotice task={task}/></LanguageProvider>);
+    root?.render(<LanguageProvider locale={locale}><FailedTaskNotice task={task} onOpenSettings={onOpenSettings}/></LanguageProvider>);
   });
   return container;
 }
@@ -95,6 +95,24 @@ describe('FailedTaskNotice', () => {
       for (const [c, keys] of Object.entries(expected)) {
         expect(lines(render(failed(c), locale)), `${locale} ${c}`).toEqual(keys.map(k => catalogs[locale][k]));
       }
+    }
+  });
+
+  it('a_failure_fixed_in_the_settings_has_a_button_to_that_section', () => {
+    const expected: Record<TaskFailureCode, 'agents' | 'projects' | null> = {
+      project_unavailable: 'projects', git_unavailable: null, repository_unavailable: 'projects', worktree: null,
+      adapter_unavailable: 'agents', launch_failed: 'agents', auth_required: 'agents', preparation_failed: null,
+      resume_refused: null, repair_limit: null, abandoned_by_user: null,
+    };
+    expect(Object.keys(expected)).toEqual(fixture.failure_codes);
+    const labels = { agents: 'Open Settings → Agents', projects: 'Open Settings → Projects' };
+    for (const [c, section] of [...Object.entries(expected), ['another_code', null] as const]) {
+      const onOpenSettings = vi.fn();
+      const buttons = [...render(failed(c), 'en-US', onOpenSettings).querySelectorAll('button')];
+      expect(buttons.map(b => b.textContent), c).toEqual(section === null ? [] : [labels[section]]);
+      act(() => buttons[0]?.click());
+      expect(onOpenSettings.mock.calls, c).toEqual(section === null ? [] : [[section]]);
+      expect(render(failed(c)).querySelector('button'), c).toBeNull();
     }
   });
 

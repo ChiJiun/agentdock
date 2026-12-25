@@ -348,8 +348,8 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
         </div></div>
         <Fragment key={task.task_id}>
           <TaskActions task={task} onChanged={refetch}/>
-          <FailedTaskNotice task={task}/>
-          <InterruptedTaskNotice task={task} onChanged={refetch}/>
+          <FailedTaskNotice task={task} onOpenSettings={section => openSettings(section, task.project_id)}/>
+          <InterruptedTaskNotice task={task} onChanged={refetch} onOpenSettings={section => openSettings(section, task.project_id)}/>
           <TaskDoneActions task={task} onChanged={refetch} onNeedCommit={openCommit} isSelected={id => id === selectedTaskId.current}/>
           {showsPrPanel(prWorks.current, task) && <PrPhasePanel task={task} works={prWorks.current} onChanged={refetch}/>}
           <TaskSessionPane task={task} report={env.report} onChanged={refetch} transcript={s => s && <TranscriptView key={s.session_id} sessionId={s.session_id}/>}/>
