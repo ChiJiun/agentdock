@@ -12,6 +12,8 @@ import { FindingsPanel, forgetSends, type ReviewDrafts } from './components/Find
 import { InterruptedTaskNotice } from './components/InterruptedTaskNotice';
 import { LanguageSettingsPanel } from './components/LanguageSettingsPanel';
 import { MonitorInbox } from './components/MonitorInbox';
+import { PrPhasePanel } from './components/PrPhasePanel';
+import { notePrTasks, showsPrPanel, type PrWorks } from './components/prWorks';
 import { SettingsView } from './components/SettingsView';
 import { StartupGate } from './components/StartupBanner';
 import { UpdateBanner } from './components/UpdateBanner';
@@ -154,6 +156,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   const reviewDrafts = useRef<ReviewDrafts>(new Map());
   // Here and not only in `FindingsPanel`, which may be closed while the task leaves `review` and comes back.
   useEffect(() => forgetSends(reviewDrafts.current, id => tasks.some(t => t.task_id === id && t.state === 'review')), [tasks]);
+  const prWorks = useRef<PrWorks>(new Map());
   const env = useEnvironmentReport(true);
   const settingsButton = useRef<HTMLButtonElement>(null);
   const langButton = useRef<HTMLButtonElement>(null);
@@ -174,6 +177,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
       if (!mounted.current || id < seq.current.applied) return;
       seq.current.applied = id;
       seq.current.retries = 0;
+      notePrTasks(prWorks.current, t);
       setProjects(p);
       setTasks(t);
       setLoadError(undefined);
@@ -347,6 +351,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
           <FailedTaskNotice task={task}/>
           <InterruptedTaskNotice task={task} onChanged={refetch}/>
           <TaskDoneActions task={task} onChanged={refetch} onNeedCommit={openCommit} isSelected={id => id === selectedTaskId.current}/>
+          {showsPrPanel(prWorks.current, task) && <PrPhasePanel task={task} works={prWorks.current} onChanged={refetch}/>}
           <TaskSessionPane task={task} report={env.report} onChanged={refetch} transcript={s => s && <TranscriptView key={s.session_id} sessionId={s.session_id}/>}/>
         </Fragment>
       </section> : <section className="empty-main">

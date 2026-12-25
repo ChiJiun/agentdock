@@ -1,0 +1,531 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const tauri = vi.hoisted(() => ({ invoke: vi.fn(), listeners: [] as Array<(e: { payload: unknown }) => void> }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: (_name: string, handler: (e: { payload: unknown }) => void) => {
+    tauri.listeners.push(handler);
+    return Promise.resolve(() => { tauri.listeners.splice(tauri.listeners.indexOf(handler), 1); });
+  },
+}));
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import publishFixture from '../../src-tauri/tests/fixtures/ipc/publish_view.json';
+import taskFixture from '../../src-tauri/tests/fixtures/ipc/task_view.json';
+import { PrPhasePanel } from './PrPhasePanel';
+import { notePrTasks, showsPrPanel, type PrWorks } from './prWorks';
+import { LanguageProvider } from '../i18n/context';
+import type { Locale } from '../i18n/language';
+import { t } from '../i18n/messages';
+import type { PrCiStatusView } from '../ipc/ci';
+import { RECONCILE_FINDINGS, TASK_STATES, type TaskState } from '../ipc/contract';
+import type { TaskView } from '../ipc/tasks';
+import { BLOCKERS, CI_STATUSES, PR_VIEW, PULL_REQUEST, PUSHED_SHA, ciView, operation } from '../testing/prStatus';
+
+(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const internals = window as unknown as Record<string, unknown>;
+const ID = (taskFixture.view as TaskView).task_id;
+const PUSHED: PrCiStatusView = { ...PR_VIEW, pushed_sha: PUSHED_SHA };
+const WITH_PR: PrCiStatusView = { ...PUSHED, pull_request: PULL_REQUEST };
+const WAITING: PrCiStatusView = { ...PR_VIEW, task_state: 'awaiting_approval', open_operations: [operation('git_push', 'recorded')] };
+const UNKNOWN: PrCiStatusView = { ...PR_VIEW, open_operations: [operation('git_push', 'outcome_unknown')] };
+const outside = (view: PrCiStatusView, task_state: TaskState): PrCiStatusView => ({ ...view, task_state, phase: { kind: 'outside' } });
+const refusal = (code: string, data?: Record<string, unknown>) => ({ code, message: 'raw backend text', ...(data && { data }) });
+
+function task(state: TaskState = 'pr', extra: Partial<TaskView> = {}): TaskView {
+  const interruption = state === 'interrupted' ? { reason: 'user_paused' as const, phase: 'pr' as const } : null;
+  return { ...(taskFixture.view as TaskView), state, interruption, acceptance: null, ...extra };
+}
+
+type Handler = (args: Record<string, unknown>) => unknown;
+let status: PrCiStatusView | Handler;
+let handlers: Record<string, Handler>;
+let works: PrWorks;
+let root: Root | undefined;
+let container: HTMLDivElement;
+const onChanged = vi.fn();
+const calls = (command: string) => tauri.invoke.mock.calls.filter(c => c[0] === command);
+
+/** As `DesktopWorkspace` does: every list is noted first, then the panel of the selected task is rendered. */
+async function show(selected: TaskView, others: TaskView[] = [], locale: Locale = 'en-US') {
+  notePrTasks(works, [selected, ...others]);
+  await act(async () => {
+    root?.render(<LanguageProvider locale={locale}>
+      <button type="button">elsewhere</button>
+      {showsPrPanel(works, selected) && <PrPhasePanel task={selected} works={works} onChanged={onChanged}/>}
+    </LanguageProvider>);
+  });
+}
+const panel = () => container.querySelector<HTMLElement>('.pr-phase-panel');
+const text = () => panel()?.textContent ?? '';
+const alertText = () => panel()?.querySelector('[role="alert"]')?.textContent ?? '';
+const button = (name: string) => [...container.querySelectorAll('button')].find(b => b.textContent === name);
+const describedBy = (el: HTMLElement) => document.getElementById(el.getAttribute('aria-describedby')!);
+const steps = () => [...container.querySelectorAll('.pr-step-state')].map(s => s.textContent);
+async function click(el: HTMLElement | undefined) {
+  expect(el).toBeTruthy();
+  await act(async () => { el!.click(); });
+}
+const storeChanged = () => act(async () => { tauri.listeners.forEach(h => h({ payload: { head_seq: 1 } })); });
+/** Lets `refocus`'s timeout run. */
+const settle = () => act(async () => { await new Promise(r => setTimeout(r, 0)); });
+function deferred() {
+  let resolve!: (v: unknown) => void;
+  let reject!: (e: unknown) => void;
+  const promise = new Promise((ok, no) => { resolve = ok; reject = no; });
+  return { promise, resolve, reject };
+}
+
+beforeEach(() => {
+  internals.__TAURI_INTERNALS__ = {};
+  tauri.invoke.mockReset();
+  tauri.listeners.length = 0;
+  onChanged.mockReset();
+  status = PR_VIEW;
+  handlers = {};
+  works = new Map();
+  tauri.invoke.mockImplementation(async (command: string, args: Record<string, unknown>) => {
+    if (command === 'task_pr_status') return typeof status === 'function' ? status(args) : status;
+    return handlers[command]?.(args);
+  });
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+});
+
+afterEach(() => {
+  act(() => root?.unmount());
+  root = undefined;
+  container.remove();
+  delete internals.__TAURI_INTERNALS__;
+});
+
+describe('which tasks have a panel', () => {
+  it('only_a_task_seen_in_pr_or_ci_reads_the_status', async () => {
+    for (const state of TASK_STATES.filter(s => s !== 'pr' && s !== 'ci')) {
+      works = new Map();
+      await show(task(state, state === 'interrupted' ? { interruption: { reason: 'user_paused', phase: 'review' } } : {}));
+      expect(panel(), state).toBeNull();
+    }
+    expect(calls('task_pr_status')).toHaveLength(0);
+    for (const [state, phase] of [['pr', 'pr'], ['ci', 'ci'], ['interrupted', 'pr'], ['interrupted', 'ci']] as const) {
+      works = new Map();
+      notePrTasks(works, [task(state, state === 'interrupted' ? { interruption: { reason: 'user_paused', phase } } : {})]);
+      expect(showsPrPanel(works, task(state, state === 'interrupted' ? { interruption: { reason: 'user_paused', phase } } : {})), `${state} ${phase}`).toBe(true);
+    }
+  });
+
+  it('an_approval_or_failure_belongs_to_the_phase_last_seen', async () => {
+    for (const state of ['awaiting_approval', 'failed'] as const) {
+      works = new Map();
+      notePrTasks(works, [task('pr')]);
+      notePrTasks(works, [task(state)]);
+      expect(showsPrPanel(works, task(state)), state).toBe(true);
+      notePrTasks(works, [task('running')]);
+      notePrTasks(works, [task(state)]);
+      expect(showsPrPanel(works, task(state)), `${state} after running`).toBe(false);
+    }
+  });
+});
+
+describe('push', () => {
+  it('push_calls_once_and_disables_while_waiting', async () => {
+    const wait = deferred();
+    handlers.task_push = () => wait.promise;
+    await show(task());
+    expect(steps()).toEqual(['Needs you', 'Not started', 'Not started']);
+    const push = button('Push branch')!;
+    expect(describedBy(push)?.textContent).toContain('You approve it');
+    await act(async () => { push.click(); push.click(); });
+    expect(calls('task_push')).toEqual([['task_push', { taskId: ID }]]);
+    expect(button('Push branch')).toBeUndefined();
+    expect(text()).toContain('Pushing…');
+    expect(steps()[0]).toBe('In progress');
+    status = PUSHED;
+    await act(async () => wait.resolve(publishFixture.views.push));
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    expect(steps()).toEqual(['Done', 'Needs you', 'Not started']);
+    expect(text()).toContain('Pushed commit: aaaaaaaaaaaa');
+    expect(text()).toContain('The next step is to create the pull request.');
+  });
+
+  it('push_does_not_check_by_itself', async () => {
+    // The backend evaluates the publish gate after a push.
+    status = { ...PR_VIEW, pull_request: PULL_REQUEST };
+    handlers.task_push = () => { status = WITH_PR; return publishFixture.views.push; };
+    await show(task());
+    expect(steps()).toEqual(['Needs you', 'Done', 'Not started']);
+    await click(button('Push branch'));
+    expect(calls('task_pr_check')).toHaveLength(0);
+    expect(steps()).toEqual(['Done', 'Done', 'Needs you']);
+  });
+
+  it('panel_keeps_waiting_through_awaiting_approval_and_shows_why_it_ended', async () => {
+    const wait = deferred();
+    handlers.task_push = () => wait.promise;
+    await show(task());
+    const element = panel();
+    await click(button('Push branch'));
+    status = WAITING;
+    await show(task('awaiting_approval'));
+    expect(panel()).toBe(element);
+    expect(text()).toContain('Waiting for your approval below.');
+    expect(steps()[0]).toBe('Needs you');
+    status = PR_VIEW;
+    await act(async () => wait.reject(refusal('approval_denied')));
+    await show(task('pr'));
+    expect(panel()).toBe(element);
+    expect(alertText()).toBe('You denied the approval. Nothing was sent. Start again when you want to send it.');
+    expect(button('Push branch')!.disabled).toBe(false);
+    handlers.task_push = () => deferred().promise;
+    await click(button('Push branch'));
+    expect(alertText()).toBe('');
+  });
+
+  it('remount_follows_the_running_push', async () => {
+    const wait = deferred();
+    handlers.task_push = () => wait.promise;
+    const other = task('running', { task_id: 'task_other' });
+    await show(task());
+    await click(button('Push branch'));
+    await show(other, [task('awaiting_approval')]);
+    expect(panel()).toBeNull();
+    status = WAITING;
+    await show(task('awaiting_approval'), [other]);
+    expect(text()).toContain('Waiting for your approval below.');
+    status = PR_VIEW;
+    await show(task('pr'), [other]);
+    expect(button('Push branch')).toBeUndefined();
+    await act(async () => wait.reject(refusal('push_rejected')));
+    expect(alertText()).toContain('The remote refused the push');
+    expect(button('Push branch')!.disabled).toBe(false);
+    expect(calls('task_push')).toHaveLength(1);
+  });
+
+  it('a_failure_while_another_task_is_shown_is_kept', async () => {
+    const wait = deferred();
+    handlers.task_push = () => wait.promise;
+    const other = task('running', { task_id: 'task_other' });
+    await show(task());
+    await click(button('Push branch'));
+    await show(other, [task('awaiting_approval')]);
+    await act(async () => wait.reject(refusal('sensitive_files_in_range', publishFixture.errors.sensitive_range.data)));
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    await show(other, [task('pr')]);
+    await show(task('pr'), [other]);
+    expect(alertText()).toContain('contain sensitive files');
+    expect(alertText()).toContain('.env');
+    expect(alertText()).not.toContain('raw backend text');
+  });
+
+  it('a_problem_ends_with_the_state_it_was_refused_in', async () => {
+    handlers.task_push = () => { throw refusal('worktree_dirty'); };
+    await show(task());
+    await click(button('Push branch'));
+    expect(alertText()).not.toBe('');
+    status = ciView({ kind: 'pending' });
+    await show(task('ci'));
+    expect(alertText()).toBe('');
+  });
+
+  it('commands_stay_off_until_the_status_is_read_again', async () => {
+    handlers.task_push = () => { throw refusal('worktree_dirty'); };
+    await show(task());
+    const late = deferred();
+    status = () => late.promise;
+    await click(button('Push branch'));
+    expect(button('Push branch')!.disabled).toBe(true);
+    await act(async () => late.resolve(PR_VIEW));
+    expect(button('Push branch')!.disabled).toBe(false);
+  });
+
+  it('same_commit_push_is_not_shown_as_success', async () => {
+    handlers.task_push = () => ({ ...publishFixture.views.push, already_pushed: true });
+    await show(task());
+    await click(button('Push branch'));
+    expect(text()).toContain('already pushed in an earlier round');
+    expect(text()).not.toContain('Pushed commit');
+    expect(button('Push branch')).toBeUndefined();
+    expect(steps()[0]).toBe('Needs you');
+  });
+
+  it('an_operation_shows_whom_it_waits_for', async () => {
+    status = { ...PR_VIEW, open_operations: [operation('git_push', 'started')] };
+    await show(task());
+    expect(text()).toContain('Pushing…');
+    expect(steps()[0]).toBe('In progress');
+    status = { ...PUSHED, open_operations: [operation('pr_create', 'recorded')] };
+    await storeChanged();
+    expect(text()).toContain('Waiting for your approval below.');
+    expect(steps()).toEqual(['Done', 'Needs you', 'Not started']);
+    status = { ...PUSHED, open_operations: [operation('pr_create', 'started')] };
+    await storeChanged();
+    expect(text()).toContain('Creating the pull request…');
+    expect(steps()[1]).toBe('In progress');
+    expect(button('Push branch')).toBeUndefined();
+  });
+
+  it('awaiting_approval_without_an_operation_offers_no_command', async () => {
+    await show(task());
+    await show(task('awaiting_approval'));
+    expect(text()).toContain('Waiting for your approval below.');
+    expect(panel()!.querySelectorAll('button')).toHaveLength(0);
+  });
+});
+
+describe('unknown results', () => {
+  it('unknown_operation_hides_push_and_offers_check', async () => {
+    status = { ...UNKNOWN, open_operations: [operation('git_push', 'outcome_unknown'), operation('pr_create', 'outcome_unknown', 'op_2')] };
+    handlers.operation_reconcile = () => publishFixture.views.reconcile;
+    await show(task());
+    expect(button('Push branch')).toBeUndefined();
+    expect(button('Check again')).toBeUndefined();
+    const checks = [...panel()!.querySelectorAll('button')];
+    expect(checks.map(b => b.textContent)).toEqual(['Check result', 'Check result']);
+    expect(checks.map(b => describedBy(b)?.textContent)).toEqual([
+      'It is not known whether the push reached GitHub.', 'It is not known whether the pull request was created.',
+    ]);
+    await click(checks[1]);
+    expect(calls('operation_reconcile')).toEqual([['operation_reconcile', { taskId: ID, operationId: 'op_2' }]]);
+  });
+
+  it('unknown_operation_shown_in_interrupted_and_failed', async () => {
+    notePrTasks(works, [task('pr')]);
+    for (const [state, next] of [['interrupted', 'then resume the task'], ['failed', 'cannot be retried until then']] as const) {
+      status = outside(UNKNOWN, state);
+      await show(task(state));
+      expect(button('Check result')!.disabled, state).toBe(false);
+      expect(text()).toContain(next);
+      expect(steps()).toEqual([]);
+      status = outside(PR_VIEW, state);
+      await storeChanged();
+      expect(panel(), state).toBeNull();
+    }
+  });
+
+  it('each_finding_has_its_own_text_and_nothing_is_sent_again', async () => {
+    const evidence = '<img src=x onerror="alert(1)"> https://github.com/o/r/pull/7';
+    const own = { applied: 'It reached GitHub.', not_applied: 'It did not reach GitHub.', undeterminable: 'AgentDock cannot tell.' };
+    for (const finding of RECONCILE_FINDINGS) {
+      status = UNKNOWN;
+      handlers.operation_reconcile = () => { status = finding === 'applied' ? PUSHED : PR_VIEW; return { finding, evidence }; };
+      await show(task());
+      await storeChanged();
+      await click(button('Check result'));
+      for (const [other, words] of Object.entries(own)) expect(text().includes(words), `${finding}: ${other}`).toBe(other === finding);
+      expect(text().includes(evidence), finding).toBe(finding === 'undeterminable');
+      expect(panel()!.querySelector('img, a')).toBeNull();
+      expect(button('Check result')).toBeUndefined();
+    }
+    expect(calls('task_push')).toHaveLength(0);
+  });
+
+  it('the_finding_stays_in_interrupted_until_the_task_moves_on', async () => {
+    status = outside(UNKNOWN, 'interrupted');
+    handlers.operation_reconcile = () => { status = outside(PR_VIEW, 'interrupted'); return { finding: 'not_applied', evidence: 'x' }; };
+    await show(task('interrupted'));
+    await click(button('Check result'));
+    expect(text()).toContain('It did not reach GitHub.');
+    status = PR_VIEW;
+    await show(task('pr'));
+    expect(text()).not.toContain('It did not reach GitHub.');
+    expect(button('Push branch')!.disabled).toBe(false);
+  });
+});
+
+describe('pull request and CI', () => {
+  it('null_blockers_are_not_a_pass', async () => {
+    status = WITH_PR;
+    await show(task());
+    expect(text()).toContain('has not been checked yet');
+    expect(steps()).toEqual(['Done', 'Done', 'Needs you']);
+    expect(button('Check again')!.disabled).toBe(false);
+  });
+
+  it('each_blocker_has_text_and_a_next_step_in_both_languages', async () => {
+    for (const locale of ['en-US', 'zh-TW'] as const) {
+      status = { ...WITH_PR, phase: { kind: 'pr', blockers: BLOCKERS } };
+      await show(task(), [], locale);
+      await storeChanged();
+      const items = [...panel()!.querySelectorAll('[role="status"] li')].map(li => li.textContent!);
+      // `not_pushed_this_round` and `no_pr` are the steps themselves.
+      expect(items).toHaveLength(BLOCKERS.length - 2);
+      expect(new Set(items).size).toBe(items.length);
+      expect(items.join()).not.toContain('{');
+      expect(items.join()).toContain('bbbbbbbbbbbb');
+      expect(items.at(-1)).toContain('gh auth status');
+      expect(text()).not.toContain(t(locale, 'pr.notChecked'));
+    }
+  });
+
+  it('check_again_shows_its_own_answer_until_the_evidence_changes', async () => {
+    status = WITH_PR;
+    handlers.task_pr_check = () => ({ ...WITH_PR, phase: { kind: 'pr', blockers: [{ kind: 'pr_is_draft' }] } });
+    await show(task());
+    await click(button('Check again'));
+    expect(calls('task_pr_check')).toEqual([['task_pr_check', { taskId: ID }]]);
+    expect(text()).toContain('The pull request is a draft.');
+    status = { ...WITH_PR, pushed_sha: 'd'.repeat(40) };
+    await storeChanged();
+    expect(text()).not.toContain('is a draft');
+    expect(text()).toContain('has not been checked yet');
+  });
+
+  it('a_refused_check_uses_the_task_texts', async () => {
+    status = WITH_PR;
+    handlers.task_pr_check = () => { throw refusal('transition_refused'); };
+    await show(task());
+    await click(button('Check again'));
+    expect(alertText()).toBe('The task or its CI result changed, so nothing was done. Look at the current status.');
+  });
+
+  it('the_address_is_text_with_a_copy_button', async () => {
+    const write = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: write } });
+    status = WITH_PR;
+    await show(task());
+    expect(panel()!.querySelector('a')).toBeNull();
+    expect(panel()!.querySelector('code')!.textContent).toBe(PULL_REQUEST.url);
+    await click(button('Copy link'));
+    expect(write).toHaveBeenCalledWith(PULL_REQUEST.url);
+    expect(text()).toContain('Copied');
+    write.mockRejectedValueOnce(new Error('denied'));
+    await click(button('Copy link'));
+    expect(text()).toContain('Could not copy');
+  });
+
+  it('a_starting_watch_is_reading_not_no_ci', async () => {
+    for (const ci_watch of ['none', 'starting'] as const) {
+      status = ciView({ kind: 'no_checks' }, { ci_watch });
+      await show(task('ci'));
+      await storeChanged();
+      expect(text()).toContain('Reading the CI status…');
+      expect(text()).not.toContain('No CI check');
+      expect(steps()).toEqual(['Done', 'Done', 'In progress']);
+    }
+    status = ciView({ kind: 'no_checks' });
+    await storeChanged();
+    expect(text()).toContain('No CI check has been reported');
+    expect(text()).not.toContain('Reading the CI status…');
+  });
+
+  it('each_ci_status_has_its_own_text', async () => {
+    const seen = new Set<string>();
+    for (const ci of CI_STATUSES) {
+      status = ciView(ci, ci.kind === 'head_changed' ? { ci_watch: 'stopped' } : {});
+      await show(task('ci'));
+      await storeChanged();
+      const line = [...panel()!.querySelectorAll('p[role="status"]')].map(p => p.textContent).join();
+      expect(line, ci.kind).not.toContain('{');
+      seen.add(line);
+    }
+    expect(seen.size).toBe(CI_STATUSES.length);
+    expect([...seen].join()).toContain('CI / build, lint');
+    status = ciView({ kind: 'head_changed', expected: PUSHED_SHA, found: '' }, { ci_watch: 'stopped' });
+    await storeChanged();
+    expect(text()).toContain('found unreadable');
+    const green = ciView({ kind: 'success' });
+    status = { ...green, actions: { ...green.actions, accept: { actor: 'user', available: false, reason: 'earlier_failure' } } };
+    await storeChanged();
+    expect(text()).toContain('one failed earlier');
+    expect(text()).not.toContain('waits for your decision');
+  });
+});
+
+describe('reading', () => {
+  it('failed_status_read_disables_commands_and_keeps_the_last_view', async () => {
+    status = WITH_PR;
+    await show(task());
+    status = () => { throw refusal('internal'); };
+    await storeChanged();
+    expect(alertText()).toContain('The pull request status could not be read: The task could not be read or changed.');
+    expect(text()).toContain(PULL_REQUEST.url);
+    expect(button('Check again')!.disabled).toBe(true);
+    status = WITH_PR;
+    button('Read again')!.focus();
+    await click(button('Read again'));
+    await settle();
+    expect(alertText()).toBe('');
+    expect(button('Check again')!.disabled).toBe(false);
+    expect(document.activeElement).toBe(panel());
+  });
+
+  it('nothing_is_offered_before_the_first_answer', async () => {
+    const first = deferred();
+    status = () => first.promise;
+    await show(task());
+    expect(text()).toContain('Reading the pull request status…');
+    expect(panel()!.querySelectorAll('button')).toHaveLength(0);
+    await act(async () => first.reject(refusal('starting')));
+    expect(alertText()).toContain('AgentDock is still starting.');
+    expect(button('Read again')).toBeTruthy();
+  });
+
+  it('late_answer_of_the_previous_task_is_dropped', async () => {
+    const late = deferred();
+    const other = task('pr', { task_id: 'task_other' });
+    status = args => args.taskId === ID ? late.promise : PR_VIEW;
+    await show(task(), [other]);
+    await show(other, [task()]);
+    await act(async () => late.resolve(WITH_PR));
+    expect(text()).not.toContain(PULL_REQUEST.url);
+    expect(button('Push branch')).toBeTruthy();
+  });
+
+  it('the_previous_task_is_not_shown_while_the_next_one_is_read', async () => {
+    const other = task('pr', { task_id: 'task_other' });
+    status = args => args.taskId === ID ? WITH_PR : deferred().promise;
+    await show(task(), [other]);
+    expect(text()).toContain(PULL_REQUEST.url);
+    await show(other, [task()]);
+    expect(text()).not.toContain(PULL_REQUEST.url);
+    expect(text()).toContain('Reading the pull request status…');
+  });
+
+  it('a_change_during_a_read_reads_once_more', async () => {
+    await show(task());
+    const slow = deferred();
+    const before = calls('task_pr_status').length;
+    status = () => slow.promise;
+    await storeChanged();
+    await storeChanged();
+    await storeChanged();
+    expect(calls('task_pr_status')).toHaveLength(before + 1);
+    status = PUSHED;
+    await act(async () => slow.resolve(PR_VIEW));
+    expect(calls('task_pr_status')).toHaveLength(before + 2);
+    expect(text()).toContain('Pushed commit');
+  });
+});
+
+describe('focus', () => {
+  it('moves_to_the_error_and_never_away_from_where_the_user_is', async () => {
+    const wait = deferred();
+    handlers.task_push = () => wait.promise;
+    await show(task());
+    button('Push branch')!.focus();
+    await click(button('Push branch'));
+    await act(async () => wait.reject(refusal('push_rejected')));
+    await settle();
+    expect(document.activeElement).toBe(panel()!.querySelector('[role="alert"]'));
+
+    status = PUSHED;
+    handlers.task_push = () => publishFixture.views.push;
+    button('Push branch')!.focus();
+    await click(button('Push branch'));
+    await settle();
+    expect(document.activeElement).toBe(panel());
+    status = PR_VIEW;
+    await storeChanged();
+
+    const second = deferred();
+    handlers.task_push = () => second.promise;
+    button('Push branch')!.focus();
+    await click(button('Push branch'));
+    button('elsewhere')!.focus();
+    await act(async () => second.reject(refusal('push_rejected')));
+    await settle();
+    expect(document.activeElement).toBe(button('elsewhere'));
+  });
+});

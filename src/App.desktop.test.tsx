@@ -80,6 +80,7 @@ import { LAST_ADAPTER_KEY, RETRY_MS, SELECTED_PROJECT_KEY } from './DesktopApp';
 import { TASK_STATES } from './ipc/contract';
 import type { ProjectView } from './ipc/projects';
 import type { TaskView } from './ipc/tasks';
+import { PR_VIEW, ciView } from './testing/prStatus';
 import { trackTest, trackedTestSettled } from './testing/trackedTest';
 
 const it = (name: string, fn: () => unknown, timeout?: number) => baseIt(name, trackTest(fn), timeout);
@@ -152,6 +153,7 @@ beforeEach(() => {
       case 'adapters_list': return { version: 1, adapters: [{ id: 'claude', label: 'Claude', launch: { type: 'executable', program: 'C:\\bin\\claude.exe' }, args: [], auth_env_names: [], extra_env: [], client_fs: false }] };
       case 'task_create': return createTask(args ?? {});
       case 'review_findings': return { verdict: null, reviewer: null, failure: null };
+      case 'task_pr_status': return data.tasks.some(t => t.task_id === args?.taskId && t.state === 'ci') ? ciView({ kind: 'pending' }) : PR_VIEW;
       case 'environment_report': throw { code: 'internal', message: 'not under test' };
       case 'task_sessions': return sessionsOf[String(args?.taskId)] ?? [];
       case 'transcript_page': return {
@@ -1111,6 +1113,38 @@ describe('desktop shell (Tauri mode)', () => {
       expect(q(page, '[data-testid="acceptance"]')!.dataset.canDefine, state).toBe(['queued', 'preparing', 'running'].includes(state) ? 'true' : 'false');
       expect(q(page, '[data-testid="acceptance"]')!.dataset.taskState).toBe(state);
     }
+  });
+
+  it('the pull request panel is there for pr and ci, and through the approval of a push', async () => {
+    data.tasks = [task('t1', 'p1', 'pr', 'In PR'), task('t2', 'p1', 'ci', 'In CI')];
+    const page = await render();
+    await click(sidebarTask(page, 'In PR'));
+    const panel = q(page, '.pr-phase-panel');
+    expect(panel?.textContent).toContain('1. Push the branch');
+    expect(panel!.compareDocumentPosition(q(page, '[data-testid="approvals"]')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    data.tasks = [task('t1', 'p1', 'awaiting_approval', 'In PR'), data.tasks[1]!];
+    await act(async () => { tauri.storeListeners.forEach(l => l({ payload: { head_seq: 5 } })); });
+    await flush();
+    expect(q(page, '.pr-phase-panel')).toBe(panel);
+    expect(panel!.textContent).toContain('Waiting for your approval below.');
+    await click(sidebarTask(page, 'In CI'));
+    expect(q(page, '.pr-phase-panel')!.textContent).toContain('CI is running.');
+    expect(new Set(calls('task_pr_status').map(c => c[1].taskId))).toEqual(new Set(['t1', 't2']));
+  });
+
+  it('a task outside pr and ci neither shows the pull request panel nor reads its status', async () => {
+    const states = TASK_STATES.filter(state => state !== 'pr' && state !== 'ci');
+    data.tasks = states.map(state => ({
+      ...task(`s-${state}`, 'p1', state, `[${state}]`),
+      interruption: state === 'interrupted' ? { reason: 'process_crashed' as const, phase: 'running' as const } : null,
+    }));
+    const page = await render();
+    for (const state of states) {
+      await click(sidebarTask(page, `[${state}]`));
+      expect(q(page, 'h1')!.textContent).toBe(`[${state}]`);
+      expect(q(page, '.pr-phase-panel'), state).toBeNull();
+    }
+    expect(calls('task_pr_status')).toHaveLength(0);
   });
 
   it('a failed action on one task does not leave its error on the next task', async () => {
