@@ -21,6 +21,7 @@
 //! stop decisions of `TaskService` never use its in-memory history.
 
 pub mod ci_phase;
+mod ci_watcher;
 pub mod event_append;
 mod phase_exit;
 pub mod phase_plan;
@@ -68,9 +69,10 @@ use crate::trust_gate::TrustGate;
 use crate::{DispatchRefusal, OrchestratorError};
 
 pub use ci_phase::{
-    diff_ci_checks, next_poll_delay, read_ci_snapshot, CiDecision, CiEventPlan, CiFlowState,
-    CiObservation, CiStatus, KnownCheck, CI_POLL, CI_POLL_MAX,
+    diff_ci_checks, next_poll_delay, read_ci_snapshot, wants_repair, CiDecision, CiEventPlan,
+    CiFlowState, CiObservation, CiStatus, KnownCheck, CI_POLL, CI_POLL_MAX,
 };
+pub use ci_watcher::CiWatchState;
 pub use event_append::{
     batch_for_accept_result, batch_for_ci_integration, batch_for_phase_outcome,
     batch_for_publish_outcome, execute_batch, AdapterError, AppendBatch, AppendDisposition,
@@ -375,6 +377,8 @@ pub struct TaskTestHooks {
     /// Awaited in `hand_over` right after it released the task lock, before the opening prompt is
     /// written.
     pub after_hand_over_unlock: Option<TestHookFn>,
+    /// Replaces [`CI_POLL`]; the back-off keeps its factors.
+    pub ci_poll: Option<std::time::Duration>,
 }
 
 /// Where a shutdown is about to run (the argument of [`TaskTestHooks::skip_shutdown`]).
@@ -509,6 +513,8 @@ pub(crate) struct Inner {
     /// What the task's last `publish_gate` found, with the PR round (`pr_round_start_seq`) it
     /// was found in; no entry after one that passed (`pr_phase.rs`).
     pub(crate) publish_blockers: Mutex<HashMap<TaskId, (i64, Vec<PublishBlocker>)>>,
+    /// The CI watch of each task in `ci` (`ci_watcher.rs`).
+    pub(crate) ci_watches: Mutex<HashMap<TaskId, Arc<ci_watcher::CiWatch>>>,
     /// What the user chose at creation, kept for this process. After a restart the adapter comes
     /// from `task.created`, else (an event written before it carried one) from the task's latest
     /// session (`scheduler::adapter_of`); the issue title is not known.
@@ -702,6 +708,7 @@ impl TaskService {
                 reviews_in_flight: Mutex::new(HashMap::new()),
                 review_failures: Mutex::new(HashMap::new()),
                 publish_blockers: Mutex::new(HashMap::new()),
+                ci_watches: Mutex::new(HashMap::new()),
                 meta: Mutex::new(HashMap::new()),
                 tick_lock: tokio::sync::Mutex::new(()),
                 scheduling_held: AtomicBool::new(false),

@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use agentdock_core::payload::session::ReviewVerdict;
+use agentdock_core::redact::Redactor;
 use agentdock_core::{ActorKind, SessionId, TaskId, TaskState, TaskTrigger};
 use agentdock_store::{TaskRow, Tx};
 
@@ -192,6 +193,17 @@ impl TaskService {
         Ok(())
     }
 
+    /// The app's redactor plus the known secrets of the task's adapter.
+    pub(super) async fn task_redactor(&self, task: &TaskId) -> Result<Redactor, TaskError> {
+        let secrets = self
+            .adapter_of(task)
+            .await?
+            .and_then(|id| (self.inner.deps.adapters)(&id))
+            .map(|adapter| known_secrets(&adapter))
+            .unwrap_or_default();
+        Ok(self.inner.deps.redactor.with_extra_known_secrets(&secrets))
+    }
+
     /// T27 on the user's command: back to `running` with `note` and, when the latest verdict is
     /// of this stay in `review`, its findings (suggestions too: the user decided to send them).
     /// Never refused by the repair limit, which only stops rounds nobody asked for; the round
@@ -209,13 +221,7 @@ impl TaskService {
             self.clone(),
         );
         let note = note.to_owned();
-        let secrets = self
-            .adapter_of(task)
-            .await?
-            .and_then(|id| (self.inner.deps.adapters)(&id))
-            .map(|adapter| known_secrets(&adapter))
-            .unwrap_or_default();
-        let redactor = self.inner.deps.redactor.with_extra_known_secrets(&secrets);
+        let redactor = self.task_redactor(task).await?;
         let back = blocking(move || {
             run_tx(&store, |tx| {
                 let row = this.review_gate(tx, &id, "sending the task back")?;

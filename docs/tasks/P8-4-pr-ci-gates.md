@@ -11,12 +11,12 @@ Issues: #10, #15 | Gate (#51): G5 (PR after human confirmation; merge stays auth
 | Item of this packet | On main `30ea8a1` (#145) | Still to do here |
 | --- | --- | --- |
 | `PublishBlocker`, the gate rules (§1 T34 conditions) | `tasks/pr_phase.rs` 13–22 (`PublishBlocker`, 8 variants), 37 (`pub fn publish_gate(&PublishEvidence)`), 83 (`read_pr_for_publish`) | done (second PR): `TaskService::publish_gate(&TaskId)` in `tasks/pr_phase.rs`. `PublishService::publish_evidence` reads the store (`PublishBasis`: the round's latest applied push, the latest recorded PR of any round, every open operation) and then that PR on GitHub, without the task lock; the free function decides; T34 is written through P8-3's transition helper (actor `integration`) in a transaction that reads the basis again and writes nothing when it changed meanwhile. The free function no longer adds `NoPr` to `GitHubUnavailable`: a recorded PR that cannot be read is not a missing one. `TaskService::publish_blockers` returns what the last gate of the current PR round found (`None`: not evaluated, also after a restart), for `task_pr_status`. Still to do: its callers (the commands; after a push, a PR creation or a reconciliation) |
-| `CiStatus`, `KnownCheck`, `CiEventPlan`, `diff_ci_checks`, `next_poll_delay`, `CI_POLL`, `CI_POLL_MAX` | `tasks/ci_phase.rs` (`diff_ci_checks` 224, `CiFlowState` 70, `read_ci_snapshot` 261; `CiEventPlan::Finish` carries a `CheckFinishState`) | use them as they are. Since the first PR of this packet the key of a check is also its recorded `name` (`workflow / name`, or the name alone; at most 256 characters, the schema limit), rows with the same key count as one check with the worst bucket, and `CiFlowState::with_known` rebuilds the state from the store (`known_ci_checks`) |
+| `CiStatus`, `KnownCheck`, `CiEventPlan`, `diff_ci_checks`, `next_poll_delay`, `CI_POLL`, `CI_POLL_MAX` | `tasks/ci_phase.rs` (`diff_ci_checks` 224, `CiFlowState` 70, `read_ci_snapshot` 261; `CiEventPlan::Finish` carries a `CheckFinishState`) | use them as they are. Since the first PR of this packet the key of a check is also its recorded `name` (`workflow / name`, or the name alone; at most 256 characters, the schema limit), rows with the same key count as one check with the worst bucket, and `CiFlowState::with_known` rebuilds the state from the store (`known_ci_checks`). Since the fourth PR a snapshot goes through `redacted_snapshot` before any of it is compared, recorded or shown: each row is reduced to its redacted label (cut to 256 characters without cutting a marker; a blank name becomes `(unnamed)`), so the key stays the name the store holds; a link that contained a secret is dropped |
 | Repair once per head, repair limit, accept refusal, phase-exit plans | `tasks/phase_plan.rs` (#145's `tasks/phase_exit.rs`, renamed by P8-3a step 0; `PhasePlanner`, `PlannedExit`), `tasks/pr_ci_flow.rs` (`PrCiFlow`: `publish`, `observe_ci`, `accept`, `fail_operation`) | drive them from real events: the repair history comes from events (P8-3 "Relationship to PR #145"), not from the planner's memory. `PrCiFlow::observe_ci` (`pr_ci_flow.rs:97`) is used for the CI snapshot diff and the check plans only; **the repair / stop decision it returns is not used** (it is computed from the planner's in-memory history). On `Failure` `TaskService` (orchestrator; §5 step 3) builds `Vec<Round>` from the task's events (P8-3a) and calls `stop_reason` itself → T38 or T42 |
 | Phase view and actions for the UI | `tasks/projection.rs`: `PhaseInputs` (32), `PrCiPhaseView` (48), `PhaseActions` (81), `project_phase` (117), `accept_refusal` (162), `accept_event` (174) | `task_pr_status` returns `project_phase(..)` as it is (no second view type); `PrPhasePanel` shows buttons from `PhaseActions` only; `accept_ci` uses `accept_refusal` as its dry-run before stopping the watcher (§5 step 4), so the UI and the backend refuse for the same reason. `accept` is available only when the recorded checks **and** the live status are green: a failed run of this stay in `ci` keeps blocking after a green rerun (`ActionReason::EarlierFailure`), as `ci_checks_passed` does |
-| Event writing | `tasks/event_append.rs`: batches (`batch_for_*`), `trait EventAppendSink` (line 119), `execute_batch`; no implementation of the trait in `src/` | done (first PR): `StoreSink` in `crates/agentdock-orchestrator/src/tasks/store_sink.rs`, one `Store::transact` that appends the batch only while the task is in the same stay in `ci` (`entered_ci_seq`); it takes `check.*` of its own task and nothing else. Still to do: its caller (`CiWatcher`), actor `integration`. T34 is written by `publish_gate` (second PR) through the transition helper, never through the sink. **`execute_batch` with `StoreSink` is used only for `check.*`**; T39, T42 and T36 end the task and always go through P8-3's `phase_exit` (which also closes sessions), never through `execute_batch` or a bare transition (§11) |
+| Event writing | `tasks/event_append.rs`: batches (`batch_for_*`), `trait EventAppendSink` (line 119), `execute_batch`; no implementation of the trait in `src/` | done (first PR): `StoreSink` in `crates/agentdock-orchestrator/src/tasks/store_sink.rs`, one `Store::transact` that appends the batch only while the task is in the same stay in `ci` (`entered_ci_seq`); it takes `check.*` of its own task and nothing else. Its caller (actor `integration`) is the CI watch (fourth PR). The sink does **not** deduplicate: only one poll of a task may run at a time, which the lock of `CiWatch::flow` guarantees (held from the read of GitHub until the append is accounted for). T34 is written by `publish_gate` (second PR) through the transition helper, never through the sink. **`execute_batch` with `StoreSink` is used only for `check.*`**; T39, T42 and T36 end the task and always go through P8-3's `phase_exit` (which also closes sessions), never through `execute_batch` or a bare transition (§11) |
 | Two dead ends before `pr` / `ci` | none | done (third PR). T28: `review_proceed_to_pr` refuses a commit this task already pushed in any round (`TaskError::CommitAlreadyPushed`): `push` would answer `AlreadyDone`, so T34 would stay out of reach (README, "`pr_published_this_round` vs Rule 5"). T44: `resume` into `pr` or `ci` refuses while an operation is `recorded`, `started` or `outcome_unknown` (`TaskError::OperationUnreconciled`): T07 / T08 would be refused after the relaunch and the task would end `failed`, where T47 is refused for the same reason. The task stays `interrupted`; `operation_reconcile` works there, then `task_resume` |
-| `CiWatcher`, async `accept_ci`, `ci_send_back`, `fail_pr` | none | all of §4's async API and §5 steps 3, 4, 4b |
+| `CiWatcher`, async `accept_ci`, `ci_send_back`, `fail_pr` | none | the watcher is done (fourth PR): `CiWatch` in `tasks/ci_watcher.rs`, one per stay in `ci` (`entered_ci_seq`). `tick` starts and ends the watches (`sync_ci_watches`), so T34, T08 and a restart need no call of their own. A poll reads the PR recorded in the store for the SHA of this round's push (`PublishService::read_ci`), without the task lock, and writes `check.*` only. `TaskService::pr_check` is "check again" (`pr`: the publish gate; `ci`: read now, also after a changed head stopped the watch); `TaskService::ci_watch` returns the live status. Still to do: `accept_ci`, `ci_send_back`, `fail_pr` and the automatic T38 / T42 (§4, §5 steps 3.3, 4, 4b); `CiPoll::send_back` already tells when every check has ended and one failed |
 | `src-tauri/src/commands/ci.rs`, `PrPhasePanel` | none | as §3 |
 | Tests | `ci_phase` unit tests: 13 (§6's seven plus `finished_terminal_check_is_not_restarted`, `repeated_success_snapshot_yields_no_duplicate_plans`, `no_checks_is_not_acceptable`, `head_changed_stops_without_plans`, `failure_repairs_once_per_head`, `gh_outage_backs_off`); `tests/pr_ci_flow.rs`: 13 planner-level tests (some share names with §6, e.g. `ci_failure_sends_back_once_per_head`, `head_changed_outside_stops_polling`, `no_checks_cannot_complete`) | §6's store-level table goes into the new `tests/pr_ci_store_flow.rs`; the existing 13 + 13 stay and must keep passing |
 
@@ -27,7 +27,7 @@ Goals:
 - **`pr` phase UI flow**: "Push" (P7-2a `push`) then "Create PR" (P7-2b `create_pr`, title/body edited by the user; the body may be prefilled from the objective and the review summary, never sent without the approval card).
 - **T34 `pr_published`** (actor `integration`): only when, in this PR round, a `git_push` succeeded (or reconciled applied), a PR exists (`pr_create` succeeded in any round), no operation is unreconciled, **and** a live read of the PR (P7-3 `pr_head`) shows `state = open`, not draft, `head_sha == expected_sha` of that push, and the PR belongs to the task repository (PRL-1; PR #29 test line 470). Otherwise stay in `pr` and show why.
 - **CI polling in `ci`**: every 30 s (backoff to 5 min after consecutive `GhError`s), `ci_for_pr(repo, number, expected_head)`.
-  - Each CI check (keyed by `workflow + name`) gets `check.started{origin: ci, name: "workflow / name", external_url}` when first seen and `check.finished{state}` when its bucket becomes terminal: `pass` → `passed`, `fail` → `failed`, `cancel` → `cancelled`. `skipping` checks are not recorded (they are neither evidence nor failure). Actor `integration`. A re-run on GitHub after a finished result starts a new `check_id`.
+  - Each CI check (keyed by `workflow + name`) gets `check.started{origin: ci, name: "workflow / name", external_url}` when first seen and `check.finished{state}` when its bucket becomes terminal: `pass` → `passed`, `fail` → `failed`, `cancel` → `cancelled`. `skipping` checks are not recorded (they are neither evidence nor failure), except that a check already recorded as running ends as `cancelled`: the contract has no state for "skipped", `passed` would be evidence GitHub never gave, and without an end the check would stay `running` for good. `cancelled` blocks T39 for the rest of this stay in `ci` (`ci_checks_passed` counts every run) but is not a failure for the repair; pausing and resuming starts a new stay, in which the skipped check is not recorded. Actor `integration`. A re-run on GitHub after a finished result starts a new `check_id`.
   - `HeadChanged` → stop polling, record nothing, show "The PR head changed outside AgentDock (expected X, found Y)"; the user may send the task back (T38) or cancel.
   - Verdict `Failure` → repair round (`Round{phase: Ci, failing: failed check names}` with P8-3's `stop_reason`) → T38 `ci_failed` (orchestrator) → `running` with a repair prompt containing failed check names and links; or T42 `repair_limit_reached` → `failed`, written through P8-3 `phase_exit(Fail)` (P4-3 §5A row H0), so the live sessions are closed with outcome `failed` (row H8).
   - Verdict `Success` → no transition; attention shows `phase_decision_pending`; the user clicks "Accept" → T39 `ci_passed_accepted` (actor `user`; guard `ci_checks_passed`, `no_unreconciled_operations`), written through P8-3 `phase_exit(Complete)` (§5A row H0), so the live sessions are closed with outcome `succeeded` (row H8).
@@ -47,7 +47,7 @@ Non-goals: merge (`pr_merge`) — not in alpha; the UI shows "Merge on GitHub yo
 
 New:
 
-- `crates/agentdock-orchestrator/src/tasks/ci_watcher.rs` (`CiWatcher`: the polling loop around #145's `ci_phase` functions; T38/T42 decisions handed to `TaskService`)
+- `crates/agentdock-orchestrator/src/tasks/ci_watcher.rs` (`CiWatch`: the polling loop around #145's `ci_phase` functions; T38/T42 decisions handed to `TaskService`)
 - `crates/agentdock-orchestrator/src/tasks/store_sink.rs` (`EventAppendSink` over `Store::transact`)
 - `crates/agentdock-orchestrator/tests/pr_ci_store_flow.rs` (§6's store-level table)
 - `src-tauri/src/commands/ci.rs` (`task_accept_ci`, `task_ci_send_back`, `task_pr_status`, `task_fail_pr`)
@@ -88,11 +88,8 @@ pub enum CiStatus {
     HeadChanged { expected: String, found: String }, Unavailable { consecutive_failures: u32 },
 }
 
-pub struct CiWatcher { /* task id, repo, pr number, expected head, known check ids by key, cancel token */ }
-impl CiWatcher {
-    /// One poll: read CI, write check events, return the status. Pure decisions live in `decide`.
-    pub async fn poll_once(&mut self) -> Result<CiStatus, TaskError>;
-}
+/// None: no watch; Starting: not read yet; Stopped: the PR head changed outside AgentDock.
+pub enum CiWatchState { None, Starting, Polling, Stopped }
 /// Pure: given previous known checks and a snapshot, which check events to write.
 pub fn diff_ci_checks(known: &std::collections::BTreeMap<String, KnownCheck>,
     snapshot: &agentdock_integrations::github::read::CiSnapshot) -> Vec<CiEventPlan>;
@@ -102,6 +99,8 @@ pub struct KnownCheck { pub check_id: CheckId, pub finished: bool }
 pub enum CiEventPlan { Start { key: String, name: String, url: Option<String> }, Finish { key: String, state: CheckState } }
 
 impl TaskService {
+    pub async fn pr_check(&self, task: &TaskId) -> Result<(), TaskError>;             // "check again" in `pr` and `ci`
+    pub fn ci_watch(&self, task: &TaskId) -> (CiWatchState, Option<CiStatus>);
     pub async fn accept_ci(&self, task: &TaskId) -> Result<(), TaskError>;            // T39 user
     pub async fn ci_send_back(&self, task: &TaskId, note: &str) -> Result<(), TaskError>; // T38 orchestrator on user command
     pub async fn fail_pr(&self, task: &TaskId, reason: &str) -> Result<(), TaskError>;    // T36 via P8-3 phase_exit(Fail); user "Give up"
@@ -115,9 +114,9 @@ impl TaskService {
    1. From projections: latest T28 seq = round start; a `git_push` after it that `succeeded`/`reconciled_applied` (take the last one's `expected_sha`); a `pr_create` `succeeded` in any round (take `pr_number`, `url`); no `recorded`/`started`/`outcome_unknown` operation.
    2. `GitHubRepo` of `origin`; the PR URL's owner/name must equal it (case-insensitive) → else `PrOtherRepository`.
    3. `pr_head(number)` → state, draft, head SHA checks.
-   4. All good → T34 (actor `integration`, trigger `pr_published`) via the P8-3 transition helper → start `CiWatcher`.
-3. `CiWatcher` runs in a task owned by `TaskService`; cancelled on leaving `ci` (pause/cancel/T38/T39). `poll_once`:
-   1. `ci_for_pr(.., expected_head)`; `HeadChanged` → stop and expose the status; `GhError` → increment failures, back off (×2 up to `CI_POLL_MAX`), status `Unavailable`.
+   4. All good → T34 (actor `integration`, trigger `pr_published`) via the P8-3 transition helper; the next `tick` starts the CI watch.
+3. The CI watch (`CiWatch`) runs in a task of its own, started by `tick` and ended by the first `tick` after the stay in `ci` is over (pause/cancel/T38/T39); a poll still running then is refused by the store. A poll:
+   1. `ci_for_pr(.., expected_head)`; `HeadChanged` → stop and expose the status (`found` from one more read of the PR; when that read shows the expected head again the poll counts as `Unavailable`); `GhError` → increment failures, back off (×2 up to `CI_POLL_MAX`), status `Unavailable`.
    2. `diff_ci_checks` → append events in one transaction (actor `integration`); a check whose bucket went back to pending after finishing (GitHub re-run) → `Start` with a new id.
    3. Verdict → status as in §1. On `Failure`, compute the round, then return the decision to `TaskService`, which executes it outside the watcher's own task (so `phase_exit` can stop and join the watcher without joining itself): T42 (`phase_exit(Fail(Failure{code: "repair_limit", message}))`) or T38 + repair prompt (P8-3 prompt helper; if the implementation session is gone, relaunch it as in P8-3 step 5.3: close every old session that is not `closed` / `failed` first, then launch with `supersedes_session_id`) — only once per head (remember the head for which a repair was triggered).
 4. `accept_ci`: first dry-run `check_task_transition` for T39 with the current facts (a rejection such as `ci_checks_passed` returns the error at once and leaves the watcher running); then stop the watcher, then `phase_exit(Complete)` = §5A row H0 with T39 as the task transition (by `user`; the projector checks `ci_checks_passed`), then `shutdown(Succeeded)` of every live session of the task; task `completed`. The UI then shows the PR link and "Merge on GitHub yourself; AgentDock alpha does not merge".
@@ -134,11 +133,12 @@ impl TaskService {
 | `new_finished_check_starts_and_finishes` | unknown key, bucket pass → `Start` then `Finish{passed}` |
 | `known_running_check_finishes` | known unfinished, bucket fail → `Finish{failed}` |
 | `skipping_not_recorded` | bucket skipping → no plan |
+| `a_running_check_that_is_skipped_ends_but_never_as_passed` | known unfinished, bucket skipping → `Finish{cancelled}`; known finished → no plan |
 | `rerun_after_finish_starts_new` | known finished, bucket pending → `Start` (new id later) |
 | `cancel_maps_to_cancelled` | bucket cancel → `Finish{cancelled}` |
 | `same_name_different_workflow_distinct` | two checks named `build` in different workflows → two keys |
 
-(These seven are on main since #145, together with six more; see "Relationship to PR #145".)
+(All but the skipped running check are on main since #145, together with six more; see "Relationship to PR #145".)
 
 `crates/agentdock-orchestrator/tests/pr_ci_store_flow.rs` (new; the planner-level `tests/pr_ci_flow.rs` of #145 stays as it is; task driven to `pr` via P8-3 helpers, approvals resolved by a simulated user):
 
@@ -163,7 +163,11 @@ impl TaskService {
 | `proceeding_with_a_pushed_commit_is_refused`, `proceeding_with_a_new_commit_is_allowed`, `a_failed_push_does_not_block_proceeding` (in `tests/review_flow.rs`, next to the other tests of T28) | the pushed commit → `CommitAlreadyPushed`, no event, still `review`; a new commit, or a commit whose push failed → T28 |
 | `head_changed_outside_stops_polling` | fake PR head changes mid-read → status `HeadChanged`, no check events for that poll, watcher stopped |
 | `no_checks_cannot_complete` | `NoChecks` → `accept_ci` returns the projector rejection (`ci_checks_passed`) and the UI message; the watcher is still running afterwards |
-| `gh_outage_backs_off` | three consecutive `GhError`s → `Unavailable{3}`, next delay 240 s (fake clock) |
+| `gh_outage_backs_off` | consecutive `GhError`s → `Unavailable{n}`; the polls are 2, 4 and 8 intervals apart; "check again" does not wait |
+| `one_watch_per_stay_in_ci`, `resume_into_ci_starts_a_fresh_watch` | many ticks → one poll; a new stay → a new watch, and the failed check of the stay before does not block accepting |
+| `pause_during_a_ci_read_writes_nothing`, `refused_append_is_tried_again` | the pause does not wait for GitHub, and the late answer is refused; an approval open in `ci` refuses the events, which are written once it is resolved |
+| `two_polls_at_once_record_one_set` | two "check again" at once → the second reads after the first has recorded; one `check.started` |
+| `secrets_in_check_names_and_links_are_not_stored` | tokens and the adapter's known secrets in a workflow, name or link → markers in the events, no link; a watch rebuilt from the store records nothing twice |
 | `restart_in_ci_marks_unknown_then_repolls` | crash with a running CI check → recovery `outcome_unknown`; resume (T44 → T08) → new `check.started` for the same key with a new id |
 | `ci_round_history_from_real_events` | acceptance for the T38 part of `round_history`: failed CI checks recorded through the real CI path (`check.started{origin: ci}` / `check.finished{failed}`, then T38) → `round_history` has a `Ci` round whose `failing` is those check names, and a second identical failure makes `stop_reason` return `SameFailureTwice`; P8-3a only tests the pure scan of T38 events, which would pass vacuously |
 | `repair_count_survives_restart` | two failed rounds recorded (one verifying failure in `verifying` and one CI failure), then the store is reopened and a new `TaskService` / `CiWatcher` built: the next CI failure counts as round 3 (rounds from `verifying` and `review` included), so with `max_repair_rounds: 3` it writes T42, not T38 |
@@ -174,9 +178,9 @@ impl TaskService {
 ## 7. Acceptance commands and expected results
 
 ```bash
-cargo test -p agentdock-orchestrator ci_phase::                             # 13 unit tests pass (on main since #145)
+cargo test -p agentdock-orchestrator ci_phase::                             # 21 unit tests pass (13 on main since #145)
 cargo test -p agentdock-orchestrator --test pr_ci_flow                      # 13 planner-level tests pass (on main since #145)
-cargo test -p agentdock-orchestrator --test pr_ci_store_flow -- --test-threads=1  # 19 pass
+cargo test -p agentdock-orchestrator --test pr_ci_store_flow -- --test-threads=1  # 45 pass so far (the table of §6 is not complete yet)
 cargo test -p agentdock-orchestrator --test p8_event_append                  # on main since #145; must keep passing
 cargo test -p agentdock-orchestrator --test p8_projection                    # on main since #145; must keep passing
 npm test                                                                    # PrPhasePanel tests pass

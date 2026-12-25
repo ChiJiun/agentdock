@@ -3,7 +3,8 @@
 //! Every store is replayed into a fresh one at the end.
 //!
 //! The publish gate (`pr → ci`) runs in a `TaskService` over `common/pr_fx.rs`: a task taken to
-//! `pr` by events, and P7-3's fake `gh` (no real `gh`, no network, no token).
+//! `pr` by events, and P7-3's fake `gh` (no real `gh`, no network, no token). So does the CI watch,
+//! which reads the PR and its checks through the same fake.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
@@ -11,32 +12,34 @@ mod common;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agentdock_core::payload::check::CheckFinishState;
 use agentdock_core::payload::common::{
     AcpPermissionContext, AcpPermissionOption, AcpPermissionOptionKind,
 };
 use agentdock_core::payload::operation::ReconcileFinding;
-use agentdock_core::payload::ApprovalRequestedPayload;
+use agentdock_core::payload::{ApprovalRequestedPayload, CheckStartedPayload};
 use agentdock_core::{
     acp_permission_fingerprint, ActorKind, ApprovalId, ApprovalReturnState, ApprovalScope,
-    ApprovalSource, AuthorityId, CheckId, CheckState, EventBody, EventEnvelope, OperationKind,
-    PolicyClass, ProjectId, Redaction, SessionState, SessionTrigger, TaskId, TaskState,
-    TaskTrigger, Timestamp,
+    ApprovalSource, AuthorityId, CheckId, CheckOrigin, CheckState, EventBody, EventEnvelope,
+    OperationKind, PolicyClass, ProjectId, Redaction, SessionState, SessionTrigger, TaskId,
+    TaskState, TaskTrigger, Timestamp,
 };
 use agentdock_integrations::github::read::{CiBucket, CiCheck, CiSnapshot, CiVerdict, PrState};
 use agentdock_orchestrator::tasks::{
     accept_event, accept_refusal, batch_for_ci_integration, ci_round, diff_ci_checks,
     execute_batch, known_ci_checks, project_phase, ActionReason, AppendBatch, AppendExecution,
     CiDecision, CiEventPlan, CiFlowState, CiIntegrationOutcome, CiObservation, CiStatus,
-    EventAppendContext, KnownCheck, PhaseInputs, PhaseOutcome, PublishBlocker, StayReason,
-    StoreSink,
+    CiWatchState, EventAppendContext, KnownCheck, PhaseInputs, PhaseOutcome, PublishBlocker,
+    StayReason, StoreSink,
 };
 use agentdock_orchestrator::{EffectOutcome, TaskError, TaskTestHooks, UserDecision};
-use agentdock_store::{OpenOptions, Store};
-use common::pr_fx::{held, pull, sha, PrFx, REPO};
-use common::task_fx::{git_ok, is_task_change, task_changes, tc, Fx as TaskFx};
+use agentdock_store::{CheckRow, OpenOptions, Store};
+use common::pr_fx::{
+    checks, held, no_checks, pull, sha, times, PrFx, CHECK_FIELDS, CHECK_LINK, REPO,
+};
+use common::task_fx::{git_ok, is_task_change, runtime, task_changes, tc, Fx as TaskFx, LONG};
 use common::{all_events, append_to, assert_replays, session_change, task_change, TempDir};
 use serde_json::json;
 
@@ -472,6 +475,36 @@ fn known_checks_are_rebuilt_from_the_store() {
     assert_replays(&fx.store);
 }
 
+/// `state-machines.md` counts `ci` checks only; a local check can have any name.
+#[test]
+fn a_local_check_is_not_a_known_ci_check() {
+    let fx = Fx::at(HAPPY, 52);
+    let (mut sink, round) = (fx.sink(), fx.round().unwrap());
+    let local = EventBody::CheckStarted(CheckStartedPayload {
+        check_id: CheckId::generate(),
+        name: "ci / build".into(),
+        origin: CheckOrigin::Local,
+        command: Some(vec!["cargo".into(), "test".into()]),
+        cwd: Some(".".into()),
+        external_url: None,
+    });
+    let actor = ActorKind::Orchestrator;
+    append_to(&fx.store, &fx.project, &fx.task, None, actor, vec![local]).unwrap();
+    assert!(fx.known(round).is_empty());
+
+    // Taken for the CI check, the local one would be finished with GitHub's result.
+    let passed = [row(Some("ci"), "build", CiBucket::Pass)];
+    assert!(is_appended(&fx.poll(&mut sink, round, &passed)));
+    let states = [("ci / build".to_owned(), CheckState::Passed)];
+    assert_eq!(fx.check_states(), states);
+    let rows = fx.store.checks_of(&fx.task).unwrap();
+    let running = rows.iter().filter(|c| c.state == CheckState::Running);
+    assert_eq!(
+        running.map(|c| c.origin).collect::<Vec<_>>(),
+        [CheckOrigin::Local]
+    );
+}
+
 /// The projection refuses exactly when the store would: a failed run of this stay in `ci` counts
 /// although a later run of the same check passed.
 #[test]
@@ -675,7 +708,9 @@ async fn gate_uses_the_latest_pull_request() {
         pull(REPO, 34, PrState::Open, &sha(1)),
     ]);
     assert_eq!(gate(&fx).await.unwrap(), Ok(()));
-    assert_eq!(fx.gh_paths(), ["repos/o/r/pulls/34"]);
+    let paths = fx.gh_paths();
+    assert_eq!(paths[0], "repos/o/r/pulls/34");
+    assert!(!paths.iter().any(|p| p == PULL_12), "{paths:?}");
     assert_replays(&fx.store);
 }
 
@@ -939,4 +974,576 @@ async fn resume_into_running_is_not_blocked() {
     fx.svc().cancel(&fx.task).await.unwrap();
     fx.no_process_left().await;
     assert_replays(&fx.store);
+}
+
+// ---- the CI watch (`ci`) -----------------------------------------------------------------------
+
+/// The file a [`held`] `gh pr checks` waits for.
+const CI_ANSWER: &str = "answer-checks";
+
+/// [`PrFx::published`]'s task goes `pr → ci` through the gate, and with it its watch starts.
+async fn enter_ci(mut fx: PrFx, hooks: TaskTestHooks, rules: Vec<serde_json::Value>) -> PrFx {
+    fx.fx.svc = Some(fx.fx.build(hooks));
+    fx.script(rules);
+    assert_eq!(gate(&fx).await.unwrap(), Ok(()));
+    fx
+}
+
+fn every(millis: u64) -> TaskTestHooks {
+    TaskTestHooks {
+        ci_poll: Some(Duration::from_millis(millis)),
+        ..TaskTestHooks::default()
+    }
+}
+
+async fn wait_until(what: &str, holds: impl Fn() -> bool) {
+    let deadline = Instant::now() + LONG;
+    while !holds() {
+        assert!(Instant::now() < deadline, "never saw {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Waits for `state` and `status` of the task's watch.
+async fn wait_watch(fx: &PrFx, state: CiWatchState, status: CiStatus) {
+    let want = (state, Some(status));
+    let what = format!("{want:?}");
+    wait_until(&what, || fx.svc().ci_watch(&fx.task) == want).await;
+}
+
+/// The task's CI checks in the order they started.
+fn ci_rows(fx: &PrFx) -> Vec<CheckRow> {
+    let mut rows = fx.store.checks_of(&fx.task).unwrap();
+    rows.retain(|c| c.origin == CheckOrigin::Ci);
+    rows.sort_by_key(|c| c.started_seq);
+    rows
+}
+
+fn ci_states(fx: &PrFx) -> Vec<(String, CheckState)> {
+    let rows = ci_rows(fx);
+    rows.into_iter().map(|c| (c.name, c.state)).collect()
+}
+
+fn state_of(name: &str, state: CheckState) -> (String, CheckState) {
+    (name.to_owned(), state)
+}
+
+/// Every `check.*` event of `origin: ci`.
+fn ci_events(fx: &PrFx) -> Vec<EventEnvelope> {
+    let ids: Vec<CheckId> = ci_rows(fx).into_iter().map(|c| c.id).collect();
+    let mut events = fx.task_events(&fx.task);
+    events.retain(|e| match e.body() {
+        Ok(EventBody::CheckStarted(p)) => ids.contains(&p.check_id),
+        Ok(EventBody::CheckFinished(p)) => ids.contains(&p.check_id),
+        _ => false,
+    });
+    events
+}
+
+/// Whether the user could accept: what the projection says and what the store does with T39
+/// (rolled back). `None`: both agree that it is possible.
+fn accept_refused(fx: &PrFx) -> Option<ActionReason> {
+    let checks = fx.store.checks_of(&fx.task).unwrap();
+    let round = fx.store.transact(|tx| ci_round(tx, &fx.task)).unwrap();
+    let (_, live) = fx.svc().ci_watch(&fx.task);
+    let view = project_phase(&PhaseInputs {
+        task_state: fx.state(),
+        checks: &checks,
+        entered_ci_seq: round.and_then(|r| u64::try_from(r).ok()),
+        live_status: live.as_ref(),
+        publish_blockers: None,
+    });
+    let ctx = EventAppendContext {
+        authority: fx.store.authority().clone(),
+        project_id: fx.project.clone(),
+        task_id: fx.task.clone(),
+        redaction: Redaction {
+            policy_version: 1,
+            applied_rules: Vec::new(),
+        },
+        now: Timestamp::now(),
+    };
+    let tried = fx.store.transact(|tx| -> agentdock_store::Result<()> {
+        tx.append(accept_event(&ctx))?;
+        Err(agentdock_store::Error::Rejected("accepted, undone".into()))
+    });
+    let stored = tried.unwrap_err().to_string();
+    let refusal = accept_refusal(&view);
+    assert_eq!(
+        refusal.is_none(),
+        stored.contains("accepted, undone"),
+        "{refusal:?} but the store: {stored}"
+    );
+    refusal
+}
+
+async fn resumed_into_ci(fx: &PrFx) {
+    fx.svc().resume(&fx.task).await.unwrap();
+    fx.wait_task(&fx.task, TaskState::Ci).await;
+}
+
+async fn cancelled(fx: &PrFx) {
+    fx.svc().cancel(&fx.task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ci_checks_recorded_as_ci_origin() {
+    let fx = PrFx::published("ci-origin").await;
+    let rules = vec![
+        open_at(&sha(1)),
+        times(1, checks(&[("ci", "build", "pending")])),
+        checks(&[("ci", "build", "pass")]),
+    ];
+    let fx = enter_ci(fx, every(20), rules).await;
+    wait_watch(&fx, CiWatchState::Polling, CiStatus::Success).await;
+    fx.wait_gh_calls(fx.gh_paths().len() + 6).await;
+
+    let events = ci_events(&fx);
+    assert!(events
+        .iter()
+        .all(|e| e.actor.kind == ActorKind::Integration));
+    let bodies: Vec<EventBody> = events.iter().map(|e| e.body().unwrap()).collect();
+    let [EventBody::CheckStarted(started), EventBody::CheckFinished(finished)] = &bodies[..] else {
+        panic!("not one start and one finish: {bodies:?}");
+    };
+    assert_eq!(started.origin, CheckOrigin::Ci);
+    assert_eq!(started.name, "ci / build");
+    assert_eq!(started.external_url.as_deref(), Some(CHECK_LINK));
+    assert_eq!(finished.check_id, started.check_id);
+    assert_eq!(finished.state, CheckFinishState::Passed);
+    assert_eq!(fx.state(), TaskState::Ci, "green CI waits for the user");
+    assert_replays(&fx.store);
+}
+
+/// Ticks start one watch, also while the task in `ci` takes the only slot of the scheduler.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_watch_per_stay_in_ci() {
+    let mut fx = PrFx::published("ci-one").await;
+    fx.fx.settings.max_parallel_tasks = 1;
+    assert_eq!(fx.svc().ci_watch(&fx.task), (CiWatchState::None, None));
+    let rules = vec![open_at(&sha(1)), checks(&[("ci", "build", "pending")])];
+    let fx = enter_ci(fx, TaskTestHooks::default(), rules).await;
+    wait_watch(&fx, CiWatchState::Polling, CiStatus::Pending).await;
+    for _ in 0..10 {
+        fx.svc().tick().await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let polled_once = [PULL_12, PULL_12, CHECK_FIELDS, PULL_12];
+    assert_eq!(fx.gh_paths(), polled_once, "the gate and one poll");
+}
+
+/// The head moves between the two reads of one poll: what `gh pr checks` said is void.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn head_changed_outside_stops_polling() {
+    let fx = PrFx::published("ci-head").await;
+    let green = checks(&[("ci", "build", "pass")]);
+    let rules = vec![times(2, open_at(&sha(1))), open_at(&sha(2)), green.clone()];
+    let fx = enter_ci(fx, every(20), rules).await;
+    let changed = CiStatus::HeadChanged {
+        expected: sha(1),
+        found: sha(2),
+    };
+    wait_watch(&fx, CiWatchState::Stopped, changed.clone()).await;
+    let calls = fx.gh_paths().len();
+    assert_eq!(calls, 5, "the gate, one poll and the look at the new head");
+    for _ in 0..3 {
+        fx.svc().tick().await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(fx.gh_paths().len(), calls, "nobody reads CI any more");
+    assert!(ci_rows(&fx).is_empty());
+    assert_eq!(accept_refused(&fx), Some(ActionReason::HeadChanged));
+
+    // "Check again" reads, and the watch stays stopped while the head is another one.
+    fx.svc().pr_check(&fx.task).await.unwrap();
+    let watch = fx.svc().ci_watch(&fx.task);
+    assert_eq!(watch, (CiWatchState::Stopped, Some(changed)));
+    assert!(fx.gh_paths().len() > calls);
+    assert!(ci_rows(&fx).is_empty());
+
+    fx.script(vec![open_at(&sha(1)), green]);
+    fx.svc().pr_check(&fx.task).await.unwrap();
+    let watch = fx.svc().ci_watch(&fx.task);
+    assert_eq!(watch, (CiWatchState::Polling, Some(CiStatus::Success)));
+    let passed = [state_of("ci / build", CheckState::Passed)];
+    assert_eq!(ci_states(&fx), passed);
+    fx.wait_gh_calls(fx.gh_paths().len() + 6).await;
+    assert_eq!(ci_states(&fx), passed);
+    assert_replays(&fx.store);
+}
+
+/// GitHub answered one read with an older head: at the next look it is the pushed commit again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_head_that_is_back_at_once_does_not_stop_the_watch() {
+    let fx = PrFx::published("ci-head-back").await;
+    let rules = vec![
+        times(2, open_at(&sha(1))),
+        times(1, open_at(&sha(2))),
+        open_at(&sha(1)),
+        checks(&[("ci", "build", "pass")]),
+    ];
+    let fx = enter_ci(fx, TaskTestHooks::default(), rules).await;
+    let missed = CiStatus::Unavailable {
+        consecutive_failures: 1,
+    };
+    wait_watch(&fx, CiWatchState::Polling, missed).await;
+    assert!(ci_rows(&fx).is_empty(), "nothing is known from that poll");
+    fx.svc().pr_check(&fx.task).await.unwrap();
+    let passed = [state_of("ci / build", CheckState::Passed)];
+    assert_eq!(ci_states(&fx), passed);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gh_outage_backs_off() {
+    let fx = PrFx::published("ci-outage").await;
+    let mut down = open_at(&sha(1));
+    down["exit"] = json!(1);
+    down["stdout"] = json!("");
+    let rules = vec![times(1, open_at(&sha(1))), down];
+    let fx = enter_ci(fx, every(200), rules).await;
+    let since = Instant::now();
+    let failures = |n| CiStatus::Unavailable {
+        consecutive_failures: n,
+    };
+    wait_watch(&fx, CiWatchState::Polling, failures(4)).await;
+    // 2, 4 and 8 times the interval lie between the four polls.
+    let waited = since.elapsed();
+    assert!(waited >= Duration::from_millis(2400), "{waited:?}");
+    assert_eq!(accept_refused(&fx), Some(ActionReason::CiUnavailable));
+    assert!(ci_rows(&fx).is_empty());
+
+    // "Check again" does not wait for the next poll.
+    let green = checks(&[("ci", "build", "pass")]);
+    fx.script(vec![open_at(&sha(1)), green]);
+    fx.svc().pr_check(&fx.task).await.unwrap();
+    let watch = fx.svc().ci_watch(&fx.task);
+    assert_eq!(watch, (CiWatchState::Polling, Some(CiStatus::Success)));
+    assert_eq!(accept_refused(&fx), None);
+    assert_replays(&fx.store);
+}
+
+/// No `gh` on this machine, then no worktree either: CI is unknown, and the watch goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_gh_or_a_worktree_ci_is_unavailable() {
+    let mut fx = PrFx::published("ci-no-gh").await;
+    fx.fx.gh = None;
+    fx.fx.svc = Some(fx.fx.build(TaskTestHooks::default()));
+    fx.move_to(TaskState::Pr, TaskState::Ci, TaskTrigger::PrPublished);
+    fx.svc().tick().await.unwrap();
+    let failures = |n| CiStatus::Unavailable {
+        consecutive_failures: n,
+    };
+    wait_watch(&fx, CiWatchState::Polling, failures(1)).await;
+    std::fs::remove_dir_all(fx.worktree_of(&fx.task)).unwrap();
+    fx.svc().pr_check(&fx.task).await.unwrap();
+    let watch = fx.svc().ci_watch(&fx.task);
+    assert_eq!(watch, (CiWatchState::Polling, Some(failures(2))));
+    assert!(ci_rows(&fx).is_empty());
+}
+
+/// Right after a push GitHub may not have registered the checks yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_checks_keeps_polling() {
+    let fx = PrFx::published("ci-none").await;
+    let rules = vec![
+        open_at(&sha(1)),
+        times(2, no_checks()),
+        checks(&[("ci", "build", "pass")]),
+    ];
+    let fx = enter_ci(fx, every(500), rules).await;
+    wait_watch(&fx, CiWatchState::Polling, CiStatus::NoChecks).await;
+    assert_eq!(accept_refused(&fx), Some(ActionReason::NoChecks));
+    wait_watch(&fx, CiWatchState::Polling, CiStatus::Success).await;
+    let passed = [state_of("ci / build", CheckState::Passed)];
+    assert_eq!(ci_states(&fx), passed);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pause_during_a_ci_read_writes_nothing() {
+    let fx = PrFx::published("ci-pause").await;
+    let rules = vec![
+        open_at(&sha(1)),
+        times(1, no_checks()),
+        held(checks(&[("ci", "build", "pass")]), CI_ANSWER),
+    ];
+    let fx = enter_ci(fx, TaskTestHooks::default(), rules).await;
+    wait_watch(&fx, CiWatchState::Polling, CiStatus::NoChecks).await;
+    let calls = fx.gh_paths().len();
+    let reading = {
+        let (svc, task) = (fx.svc().clone(), fx.task.clone());
+        tokio::spawn(async move { svc.pr_check(&task).await })
+    };
+    fx.wait_gh_calls(calls + 2).await;
+    let pause = fx.svc().pause(&fx.task);
+    let paused = tokio::time::timeout(Duration::from_secs(60), pause).await;
+    fx.let_through(CI_ANSWER);
+    paused.expect("the pause waited for the read").unwrap();
+
+    let late = reading.await.unwrap();
+    assert!(matches!(late, Err(TaskError::Transition(_))), "{late:?}");
+    assert_eq!(fx.state(), TaskState::Interrupted);
+    assert!(ci_rows(&fx).is_empty());
+    let gone = (CiWatchState::None, None);
+    wait_until("no watch", || fx.svc().ci_watch(&fx.task) == gone).await;
+    let refused = fx.svc().pr_check(&fx.task).await;
+    assert!(
+        matches!(refused, Err(TaskError::Transition(_))),
+        "{refused:?}"
+    );
+    assert_replays(&fx.store);
+}
+
+/// A new stay in `ci`: the failed check of the one before counts for nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_into_ci_starts_a_fresh_watch() {
+    let fx = PrFx::published("ci-resume").await;
+    let rules = vec![open_at(&sha(1)), checks(&[("ci", "build", "fail")])];
+    let fx = enter_ci(fx, TaskTestHooks::default(), rules).await;
+    let failed = CiStatus::Failure {
+        failed: vec!["ci / build".into()],
+    };
+    wait_watch(&fx, CiWatchState::Polling, failed).await;
+    assert_eq!(accept_refused(&fx), Some(ActionReason::CiFailed));
+    fx.svc().pause(&fx.task).await.unwrap();
+
+    fx.script(vec![open_at(&sha(1)), checks(&[("ci", "build", "pass")])]);
+    resumed_into_ci(&fx).await;
+    wait_watch(&fx, CiWatchState::Polling, CiStatus::Success).await;
+    let name = "ci / build";
+    assert_eq!(
+        ci_states(&fx),
+        [
+            state_of(name, CheckState::Failed),
+            state_of(name, CheckState::Passed)
+        ]
+    );
+    assert_eq!(accept_refused(&fx), None);
+    cancelled(&fx).await;
+}
+
+/// The green check of the stay before does not let the user accept in the new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_ci_from_previous_round_ignored() {
+    let fx = PrFx::published("ci-stale").await;
+    let rules = vec![open_at(&sha(1)), checks(&[("ci", "build", "pass")])];
+    let fx = enter_ci(fx, TaskTestHooks::default(), rules).await;
+    wait_watch(&fx, CiWatchState::Polling, CiStatus::Success).await;
+    assert_eq!(accept_refused(&fx), None);
+    fx.svc().pause(&fx.task).await.unwrap();
+
+    fx.script(vec![open_at(&sha(1)), no_checks()]);
+    resumed_into_ci(&fx).await;
+    wait_watch(&fx, CiWatchState::Polling, CiStatus::NoChecks).await;
+    let passed = [state_of("ci / build", CheckState::Passed)];
+    assert_eq!(ci_states(&fx), passed);
+    assert_eq!(accept_refused(&fx), Some(ActionReason::NoChecks));
+    cancelled(&fx).await;
+}
+
+#[test]
+fn restart_in_ci_marks_unknown_then_repolls() {
+    let rt = runtime();
+    let mut fx = rt.block_on(async {
+        let fx = PrFx::published("ci-restart").await;
+        let rules = vec![open_at(&sha(1)), checks(&[("ci", "build", "pending")])];
+        let fx = enter_ci(fx, TaskTestHooks::default(), rules).await;
+        wait_watch(&fx, CiWatchState::Polling, CiStatus::Pending).await;
+        fx
+    });
+    let name = "ci / build";
+    assert_eq!(ci_states(&fx), [state_of(name, CheckState::Running)]);
+    fx.fx.crash(rt);
+    let rt = runtime();
+    rt.block_on(async {
+        fx.fx.restart(TaskTestHooks::default());
+        assert_eq!(fx.state(), TaskState::Interrupted);
+        assert_eq!(ci_states(&fx), [state_of(name, CheckState::OutcomeUnknown)]);
+
+        resumed_into_ci(&fx).await;
+        wait_watch(&fx, CiWatchState::Polling, CiStatus::Pending).await;
+        assert_eq!(
+            ci_states(&fx),
+            [
+                state_of(name, CheckState::OutcomeUnknown),
+                state_of(name, CheckState::Running)
+            ]
+        );
+        cancelled(&fx).await;
+    });
+}
+
+/// The store refuses the events while an approval is open in `ci`: the stay goes on, so does its
+/// watch, and the same events are written once the approval is resolved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_append_is_tried_again() {
+    let fx = PrFx::published("ci-refused").await;
+    let rules = vec![open_at(&sha(1)), no_checks()];
+    let fx = enter_ci(fx, every(20), rules).await;
+    wait_watch(&fx, CiWatchState::Polling, CiStatus::NoChecks).await;
+    let target = json!({
+        "description": "comment on PR #12",
+        "pr_number": 12,
+        "content_sha256": "0".repeat(64),
+    });
+    let done = EffectOutcome::Succeeded { result: json!({}) };
+    let comment = fx.start(OperationKind::PrComment, target, done);
+    fx.wait_task(&fx.task, TaskState::AwaitingApproval).await;
+
+    fx.script(vec![open_at(&sha(1)), checks(&[("ci", "build", "pass")])]);
+    wait_watch(&fx, CiWatchState::Polling, CiStatus::Success).await;
+    fx.wait_gh_calls(fx.gh_paths().len() + 6).await;
+    fx.svc().tick().await.unwrap();
+    let watch = fx.svc().ci_watch(&fx.task);
+    assert_eq!(watch, (CiWatchState::Polling, Some(CiStatus::Success)));
+    assert!(ci_rows(&fx).is_empty());
+
+    fx.decide(UserDecision::Approve).await;
+    comment.await.unwrap().unwrap();
+    wait_until("the check", || !ci_rows(&fx).is_empty()).await;
+    fx.wait_gh_calls(fx.gh_paths().len() + 6).await;
+    let passed = [state_of("ci / build", CheckState::Passed)];
+    assert_eq!(ci_states(&fx), passed);
+    assert_eq!(ci_events(&fx).len(), 2);
+    assert_replays(&fx.store);
+}
+
+/// [`StoreSink`] does not look for duplicates: the watch lets one poll in at a time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_polls_at_once_record_one_set() {
+    let fx = PrFx::published("ci-twice").await;
+    let rules = vec![
+        open_at(&sha(1)),
+        times(1, no_checks()),
+        held(checks(&[("ci", "build", "pass")]), CI_ANSWER),
+    ];
+    let fx = enter_ci(fx, TaskTestHooks::default(), rules).await;
+    wait_watch(&fx, CiWatchState::Polling, CiStatus::NoChecks).await;
+    let calls = fx.gh_paths().len();
+    let check_again = || {
+        let (svc, task) = (fx.svc().clone(), fx.task.clone());
+        tokio::spawn(async move { svc.pr_check(&task).await })
+    };
+    let (a, b) = (check_again(), check_again());
+    fx.wait_gh_calls(calls + 2).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(fx.gh_paths().len(), calls + 2, "the second one waits");
+    fx.let_through(CI_ANSWER);
+    a.await.unwrap().unwrap();
+    b.await.unwrap().unwrap();
+    let passed = [state_of("ci / build", CheckState::Passed)];
+    assert_eq!(ci_states(&fx), passed);
+    assert_eq!(ci_events(&fx).len(), 2);
+    assert_replays(&fx.store);
+}
+
+/// A check recorded as running that GitHub then skipped: it ends, it is no evidence, and it does
+/// not keep the task from being accepted in a new stay in `ci`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_check_that_github_skipped_ends() {
+    let fx = PrFx::published("ci-skipped").await;
+    let rows = |docs| checks(&[("ci", "build", "pass"), ("ci", "docs", docs)]);
+    let rules = vec![open_at(&sha(1)), rows("pending")];
+    let fx = enter_ci(fx, TaskTestHooks::default(), rules).await;
+    wait_watch(&fx, CiWatchState::Polling, CiStatus::Pending).await;
+    let build = || state_of("ci / build", CheckState::Passed);
+    let running = state_of("ci / docs", CheckState::Running);
+    assert_eq!(ci_states(&fx), [build(), running]);
+
+    fx.script(vec![open_at(&sha(1)), rows("skipping")]);
+    for _ in 0..2 {
+        fx.svc().pr_check(&fx.task).await.unwrap();
+        let ended = state_of("ci / docs", CheckState::Cancelled);
+        assert_eq!(ci_states(&fx), [build(), ended]);
+    }
+    assert_eq!(accept_refused(&fx), Some(ActionReason::EarlierFailure));
+
+    fx.svc().pause(&fx.task).await.unwrap();
+    resumed_into_ci(&fx).await;
+    wait_watch(&fx, CiWatchState::Polling, CiStatus::Success).await;
+    assert_eq!(
+        ci_states(&fx)[2..],
+        [build()],
+        "a skipped row is not recorded"
+    );
+    assert_eq!(accept_refused(&fx), None);
+    cancelled(&fx).await;
+}
+
+/// Names and links come from whoever can change a workflow of the repository.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn secrets_in_check_names_and_links_are_not_stored() {
+    let token = format!("ghp_{}", "0".repeat(36));
+    // The adapter's own secret, which the app's redactor does not know.
+    let (var, key) = ("AGENTDOCK_TEST_CI_WATCH_KEY", "ci-watch-adapter-key");
+    std::env::set_var(var, key);
+    let fx = PrFx::published("ci-secret").await;
+    let var = var.to_owned();
+    fx.adapter.lock().unwrap().auth_env_names.push(var);
+    let rows = |bucket: &str| {
+        let mut rule = checks(&[]);
+        let link = format!("https://ci.example/{token}/1");
+        rule["stdout"] = json!(json!([
+            { "name": format!("deploy {token}"), "workflow": key, "bucket": bucket, "link": link },
+            { "name": "", "workflow": "", "bucket": "pass", "link": CHECK_LINK },
+        ])
+        .to_string());
+        rule
+    };
+    let label = "[REDACTED:known_secret] / deploy [REDACTED:github_token]";
+    let rules = vec![open_at(&sha(1)), rows("pending")];
+    let fx = enter_ci(fx, TaskTestHooks::default(), rules).await;
+    wait_watch(&fx, CiWatchState::Polling, CiStatus::Pending).await;
+    let unnamed = || state_of("(unnamed)", CheckState::Passed);
+    let running = state_of(label, CheckState::Running);
+    assert_eq!(ci_states(&fx), [unnamed(), running]);
+
+    // The recorded name is the key: a flow rebuilt from the store knows every check.
+    let other = fx.build(TaskTestHooks::default());
+    other.tick().await.unwrap();
+    let pending = (CiWatchState::Polling, Some(CiStatus::Pending));
+    wait_until("the other watch", || other.ci_watch(&fx.task) == pending).await;
+    assert_eq!(ci_rows(&fx).len(), 2);
+
+    fx.script(vec![open_at(&sha(1)), rows("fail")]);
+    fx.svc().pr_check(&fx.task).await.unwrap();
+    let failed = CiStatus::Failure {
+        failed: vec![label.to_owned()],
+    };
+    assert_eq!(fx.svc().ci_watch(&fx.task).1, Some(failed));
+    assert_eq!(
+        ci_states(&fx),
+        [unnamed(), state_of(label, CheckState::Failed)]
+    );
+    let events = ci_events(&fx);
+    for e in &events {
+        let text = serde_json::to_string(e).unwrap();
+        assert!(!text.contains(&token) && !text.contains(key), "{text}");
+        let rules = &e.redaction.applied_rules;
+        assert_eq!(rules, &["github_token", "known_secret"]);
+    }
+    let links: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e.body() {
+            Ok(EventBody::CheckStarted(p)) => Some(p.external_url),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(links, [Some(CHECK_LINK.to_owned()), None]);
+    assert_replays(&fx.store);
+}
+
+/// "Check again" in `pr` is the publish gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn check_again_in_pr_runs_the_gate() {
+    let fx = PrFx::published("ci-again-pr").await;
+    fx.script(vec![pull(REPO, 12, PrState::Draft, &sha(1))]);
+    fx.svc().pr_check(&fx.task).await.unwrap();
+    assert_eq!(fx.state(), TaskState::Pr);
+    let draft = Some(vec![PublishBlocker::PrIsDraft]);
+    assert_eq!(kept_blockers(&fx).await, draft);
+    fx.script(vec![open_at(&sha(1)), no_checks()]);
+    fx.svc().pr_check(&fx.task).await.unwrap();
+    assert_eq!(fx.state(), TaskState::Ci);
 }

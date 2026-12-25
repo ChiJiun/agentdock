@@ -3,6 +3,12 @@
 //!
 //! The store accepts `check.started` in any task state, so a CI read that ends after the task
 //! left `ci` would still be recorded. [`StoreSink`] refuses it in the transaction that appends.
+//!
+//! **One poll at a time.** The sink does not look for a check the store already has: two polls that
+//! both compared GitHub with the store before either of them appended would record every new check
+//! twice, and the runs nobody tracks would stay `running`. The lock of `CiWatch::flow`
+//! (`ci_watcher.rs`), held from the read of GitHub until the append is accounted for, is what rules
+//! that out; there is one watch per stay in `ci`, and nothing else may use the sink.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -50,15 +56,34 @@ pub fn known_ci_checks(
     Ok(known)
 }
 
-enum Stay {
+pub(super) enum Stay {
     Current,
     /// An approval inside `ci` (T40): the same stay goes on once it is resolved (T19).
     Detour,
     Over,
 }
 
+/// Whether the stay in `ci` that began at `round` goes on. Once it is over it stays over: every way
+/// into `ci` writes a greater `entered_ci_seq`.
+pub(super) fn stay(tx: &Tx<'_>, task: &TaskId, round: i64) -> agentdock_store::Result<Stay> {
+    let Some(row) = tx.task(task)? else {
+        return Ok(Stay::Over);
+    };
+    if entered_ci_seq(tx, task)? != Some(round) {
+        return Ok(Stay::Over);
+    }
+    // T38 leaves `entered_ci_seq` as it is, so the state decides too; and an approval of the
+    // repair turn returns to `running`, not to `ci`.
+    Ok(match (row.state, row.awaiting) {
+        (TaskState::Ci, _) => Stay::Current,
+        (TaskState::AwaitingApproval, Some((_, ApprovalReturnState::Ci))) => Stay::Detour,
+        _ => Stay::Over,
+    })
+}
+
 /// Appends a batch of the task's CI check events, all or none, only while the task is in the stay
-/// in `ci` that began at `round`. Blocking, like [`Store::transact`].
+/// in `ci` that began at `round`. Does not deduplicate: only the holder of the watch's flow lock
+/// may use it (module docs). Blocking, like [`Store::transact`].
 pub struct StoreSink {
     store: Arc<Store>,
     task: TaskId,
@@ -74,22 +99,6 @@ impl StoreSink {
             round,
             left_round: false,
         }
-    }
-
-    fn stay(&self, tx: &Tx<'_>) -> agentdock_store::Result<Stay> {
-        let Some(row) = tx.task(&self.task)? else {
-            return Ok(Stay::Over);
-        };
-        if entered_ci_seq(tx, &self.task)? != Some(self.round) {
-            return Ok(Stay::Over);
-        }
-        // T38 leaves `entered_ci_seq` as it is, so the state decides too; and an approval of the
-        // repair turn returns to `running`, not to `ci`.
-        Ok(match (row.state, row.awaiting) {
-            (TaskState::Ci, _) => Stay::Current,
-            (TaskState::AwaitingApproval, Some((_, ApprovalReturnState::Ci))) => Stay::Detour,
-            _ => Stay::Over,
-        })
     }
 
     /// The last batch was refused because this stay in `ci` is over: no later one can succeed.
@@ -114,7 +123,7 @@ impl EventAppendSink for StoreSink {
         }
         let mut left = false;
         let appended = self.store.transact(|tx| {
-            match self.stay(tx)? {
+            match stay(tx, &self.task, self.round)? {
                 Stay::Current => {}
                 Stay::Detour => {
                     return Err(StoreError::Rejected("the task awaits an approval".into()));
