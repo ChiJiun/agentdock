@@ -16,7 +16,7 @@ mod common;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agentdock_core::metrics::{decode_events, task_metrics};
 use agentdock_core::payload::session::{
@@ -28,7 +28,7 @@ use agentdock_core::{
 };
 use agentdock_orchestrator::acceptance::AcceptanceStatus;
 use agentdock_orchestrator::tasks::{
-    EditLaunchFn, FindingsView, ReviewFailureCode, ReviewerStatus, TestHookFn,
+    EditLaunchFn, FindingsView, ReviewFailure, ReviewFailureCode, ReviewerStatus, TestHookFn,
 };
 use agentdock_orchestrator::{AcceptanceService, ChecklistInput};
 use agentdock_orchestrator::{ReviewFault, SessionConfig, ShutdownSite, TaskError, TaskTestHooks};
@@ -1103,6 +1103,18 @@ async fn findings(fx: &Fx, task: &TaskId) -> FindingsView {
     fx.svc().review_findings(task).await.unwrap()
 }
 
+/// Waits until a round whose reviewer did not start has ended: its S03 is written before that.
+async fn round_failure(fx: &Fx, task: &TaskId) -> ReviewFailure {
+    let deadline = Instant::now() + LONG;
+    loop {
+        if let Some(failure) = findings(fx, task).await.failure {
+            return failure;
+        }
+        assert!(Instant::now() < deadline, "the round never failed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn review_commands_refused_while_reviewer_runs() {
     let fx = Fx::with(
@@ -1565,6 +1577,7 @@ async fn reviewer_launch_failure_leaves_review_with_exit() {
             .is_some_and(|r| r.state == SessionState::Failed)
     })
     .await;
+    round_failure(&fx, &task).await;
     let reviewer = reviewers(&fx, &task)[0].id.clone();
     let evs = fx.task_events(&task);
     let s03 = session_change(&evs, &reviewer, "starting", "failed").unwrap();
@@ -1587,6 +1600,142 @@ async fn reviewer_launch_failure_leaves_review_with_exit() {
     fx.svc().accept_without_pr(&task, &[]).await.unwrap();
     assert_eq!(fx.state(&task), TaskState::Completed);
     assert_eq!(findings(&fx, &task).await.failure, None);
+    assert_replays(&fx.store);
+}
+
+/// ACP `auth_required` at the launch: the user reads which agent to sign in to, and after that
+/// "Rerun review" starts a reviewer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reviewer_launch_auth_error_names_the_agent_to_sign_in_to() {
+    let edit = reviewer_edits(&[
+        &["--scenario", "auth-required"],
+        &["--scenario", "scripted", "--arg", MERGEABLE],
+    ]);
+    let fx = Fx::with("rv-launch-auth", opts(edit, TaskTestHooks::default())).await;
+    let task = to_review(&fx).await;
+    let failure = round_failure(&fx, &task).await;
+    assert!(interruptions(&fx.task_events(&task)).is_empty(), "no T30");
+    assert_eq!(failure.code, ReviewFailureCode::AuthRequired);
+    assert_eq!(failure.agent.as_deref(), Some("Mock agent"));
+    let detail = failure.detail.unwrap();
+    assert!(detail.contains("Authentication required"), "{detail}");
+    assert!(!detail.contains("ghp_0"), "{detail}");
+
+    fx.svc().review_rerun(&task).await.unwrap();
+    verdicts(&fx, &task, 1).await;
+    assert_eq!(findings(&fx, &task).await.failure, None);
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+// ---- an Antigravity reviewer (P3-12) -------------------------------------------------------------
+
+/// A task in `review` whose adapter is the built-in Antigravity entry; its agents run `agy-like`,
+/// the reviewer with `--arg <reviewer>`. Also the methods the reviewer receives (a file).
+async fn antigravity_review(tag: &str, reviewer: &str) -> (Fx, TaskId, std::path::PathBuf) {
+    let records = TempDir::new(tag);
+    let record = records.path().join("reviewer.ndjson");
+    let (arg, file) = (reviewer.to_owned(), record.to_string_lossy().into_owned());
+    let edit: EditLaunchFn = Arc::new(move |cfg: &mut SessionConfig| {
+        let args = match cfg.role {
+            SessionRole::Review => vec!["--arg", &arg, "--record", &file],
+            _ => vec!["--arg", "1.5.30"],
+        };
+        cfg.command.args = ["--scenario", "agy-like"]
+            .into_iter()
+            .chain(args)
+            .map(str::to_owned)
+            .collect();
+        // Keeps the record's directory for as long as the service lives.
+        let _ = &records;
+    });
+    let fx = Fx::with(tag, opts(edit, TaskTestHooks::default())).await;
+    {
+        let mut adapter = fx.adapter.lock().unwrap();
+        adapter.id = "antigravity".into();
+        adapter.label = "Antigravity".into();
+        adapter.args = vec!["acp".into()];
+        adapter.permission_mode = Some("default".into());
+        adapter.terms_ack_version = Some(1);
+    }
+    let task = to_review(&fx).await;
+    (fx, task, record)
+}
+
+/// The methods in a `--record` file, `session/set_mode` with its mode.
+fn methods(record: &std::path::Path) -> Vec<String> {
+    let text = std::fs::read_to_string(record).unwrap_or_default();
+    text.lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .map(|m| match m["params"]["modeId"].as_str() {
+            Some(mode) => format!("{} {mode}", m["method"].as_str().unwrap()),
+            None => m["method"].as_str().unwrap().to_owned(),
+        })
+        .collect()
+}
+
+const SET_DEFAULT: &str = "session/set_mode default";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn antigravity_reviewer_is_in_default_mode_before_its_brief() {
+    let arg = format!("1.5.30;verdict={MERGEABLE}");
+    let (fx, task, record) = antigravity_review("rv-agy", &arg).await;
+    fx.wait_review_settled(&task).await;
+    verdicts(&fx, &task, 1).await;
+    assert_eq!(
+        methods(&record)[..4],
+        ["initialize", "session/new", SET_DEFAULT, "session/prompt"]
+    );
+    let reviewer = reviewers(&fx, &task).remove(0);
+    assert_eq!(reviewer.adapter_id.as_str(), "antigravity");
+    let view = findings(&fx, &task).await;
+    assert_eq!(view.verdict.unwrap().verdict, ReviewVerdict::Mergeable);
+    assert_eq!(view.failure, None);
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_antigravity_reviewer_is_refused_before_session_new() {
+    let (fx, task, record) = antigravity_review("rv-agy-old", "1.5.29").await;
+    let failure = round_failure(&fx, &task).await;
+    assert_eq!(methods(&record), ["initialize"]);
+    assert_eq!(failure.code, ReviewFailureCode::LaunchFailed);
+    assert_eq!(failure.agent, None);
+    let detail = failure.detail.unwrap();
+    assert!(
+        detail.contains("1.5.29") && detail.contains("1.5.30"),
+        "{detail}"
+    );
+    assert_eq!(fx.state(&task), TaskState::Review);
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// Three resets are allowed; the fourth switch ends the reviewer and interrupts the review.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_antigravity_reviewer_that_keeps_leaving_default_mode_is_closed() {
+    let arg = format!("1.5.30;start=default;drift=4;verdict={MERGEABLE}");
+    let (fx, task, record) = antigravity_review("rv-agy-drift", &arg).await;
+    fx.wait_task(&task, TaskState::Interrupted).await;
+    let evs = fx.task_events(&task);
+    let interruption = &interruptions(&evs)[0].payload["interruption"];
+    assert_eq!(interruption["reason"], "session_unavailable");
+    assert_eq!(interruption["phase"], "review");
+    let reviewer = reviewers(&fx, &task).remove(0);
+    assert_eq!(reviewer.state, SessionState::Failed);
+    let failed = session_change(&evs, &reviewer.id, "active", "failed").unwrap();
+    assert_eq!(failed.payload["error"]["code"], "agent_mode_reset_failed");
+    assert!(of_type(&evs, "session.review_verdict_recorded").is_empty());
+    let calls = methods(&record);
+    let resets = calls.iter().filter(|c| *c == SET_DEFAULT).count();
+    assert_eq!(resets, 1 + 3, "{calls:?}");
+    // Cancel closes only the implementation session: `no_process_left` also proves the reviewer's end.
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
     assert_replays(&fx.store);
 }
 
@@ -2360,7 +2509,7 @@ async fn send_back_hands_over_the_note_and_the_findings() {
         review_fault: Some(Arc::new(move |f| {
             f == ReviewFault::Prepare && b.load(Ordering::SeqCst)
         })),
-        ..exit_unnoticed()
+        ..TaskTestHooks::default()
     };
     let fx = Fx::with("rv-send-back", opts(verdict_edit(suggestion), hooks)).await;
     let task = to_review(&fx).await;
@@ -2419,16 +2568,6 @@ const ADAPTER_VAR: &str = "AGENTDOCK_P83B3C_TEST_AUTH";
 const APP_SECRET: &str = "known-app-secret-0123456789";
 const ADAPTER_SECRET: &str = "known-adapter-secret-9876543210";
 
-/// Holds the unexpected-close watcher for good. It writes nothing while the task is in `review`, but
-/// one that is late on a loaded host would find the task `running` after the T27 and pause it (T14)
-/// before the relaunch these tests are about.
-fn exit_unnoticed() -> TaskTestHooks {
-    TaskTestHooks {
-        watcher_before_lock: Some(Arc::new(Notify::new())),
-        ..TaskTestHooks::default()
-    }
-}
-
 /// Resumes the paused task and returns the first prompt of the session the resume launches.
 async fn resume_handoff(fx: &Fx, task: &TaskId) -> EventEnvelope {
     let n = prompts(&fx.task_events(task)).len();
@@ -2461,7 +2600,7 @@ async fn undelivered_send_back_is_resent_once_on_resume() {
     let (held, release, gate) = gate_nth(3);
     let hooks = TaskTestHooks {
         before_trust_check: Some(gate),
-        ..exit_unnoticed()
+        ..TaskTestHooks::default()
     };
     let mut o = opts(verdict_edit(suggestion), hooks);
     o.secrets = vec![APP_SECRET.to_owned()];
@@ -2550,7 +2689,7 @@ async fn undelivered_send_back_survives_a_failed_relaunch_and_retry() {
             cfg.command.args = vec!["--scenario".into(), "exit-early".into()];
         }
     });
-    let fx = Fx::with("rv-resend-retry", opts(edit, exit_unnoticed())).await;
+    let fx = Fx::with("rv-resend-retry", opts(edit, TaskTestHooks::default())).await;
     let task = to_review(&fx).await;
     fx.wait_review_settled(&task).await;
     let coding = fx.sessions(&task)[0].id.clone();

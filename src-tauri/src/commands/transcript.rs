@@ -88,21 +88,29 @@ pub async fn task_sessions(
 ) -> Result<Vec<TaskSessionView>, IpcError> {
     let ready = state.ready()?;
     when_ready(&state, move || {
-        let views = task_sessions_of(&ready.store, &task_id)?;
-        Ok(mark_waiting(views, |id| ready.tasks.prompt_waiting(id)))
+        task_sessions_waiting(&ready.store, &task_id, |id| ready.tasks.prompt_waiting(id))
     })
     .await
 }
 
-/// Sets `prompt_waiting` of the live session; it is not in the store.
-pub fn mark_waiting(
-    mut views: Vec<TaskSessionView>,
+/// [`task_sessions_of`] with `prompt_waiting` of the live session, which is not in the store and is
+/// read before the states: the other way round, a prompt whose turn starts in between is neither
+/// waiting nor `active`.
+pub fn task_sessions_waiting(
+    store: &Store,
+    task_id: &str,
     waiting: impl Fn(&SessionId) -> bool,
-) -> Vec<TaskSessionView> {
+) -> Result<Vec<TaskSessionView>, IpcError> {
+    let waits = task_sessions_of(store, task_id)?
+        .into_iter()
+        .find(|view| view.live)
+        .map(|view| view.session_id)
+        .filter(waiting);
+    let mut views = task_sessions_of(store, task_id)?;
     for view in views.iter_mut().filter(|view| view.live) {
-        view.prompt_waiting = waiting(&view.session_id);
+        view.prompt_waiting = waits.as_ref() == Some(&view.session_id);
     }
-    views
+    Ok(views)
 }
 
 pub fn task_sessions_of(store: &Store, task_id: &str) -> Result<Vec<TaskSessionView>, IpcError> {

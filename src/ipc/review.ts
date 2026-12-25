@@ -12,7 +12,7 @@ export const REVIEW_ERROR_CODES = ['no_mergeable_verdict', 'reviewer_running', '
 
 /** IPC-only: `ReviewFailureCode`, why a round ended without a usable verdict (findings_view.json `failure_codes`). */
 export const REVIEW_FAILURE_CODES = [
-  'no_tested_commit', 'prepare_failed', 'launch_failed', 'turn_timeout', 'not_recorded', 'not_sent_back',
+  'no_tested_commit', 'prepare_failed', 'launch_failed', 'auth_required', 'turn_timeout', 'not_recorded', 'not_sent_back',
 ] as const;
 export type ReviewFailureCode = typeof REVIEW_FAILURE_CODES[number];
 
@@ -50,8 +50,11 @@ export interface ReviewerStatus {
 export interface FindingsView {
   verdict: VerdictView | null;
   reviewer: ReviewerStatus | null;
-  /** Why the last round ended without a usable verdict; `detail` is redacted text to show as is. */
-  failure: { code: ReviewFailureCode; detail: string | null } | null;
+  /**
+   * Why the last round ended without a usable verdict; `detail` is redacted text to show as is, `agent` the label of
+   * the agent to sign in to (only with `auth_required`).
+   */
+  failure: { code: ReviewFailureCode; detail: string | null; agent?: string } | null;
 }
 
 function oneOf<T extends string>(list: readonly T[], v: unknown): v is T {
@@ -85,7 +88,8 @@ export function isFindingsView(v: unknown): v is FindingsView {
   return (v.verdict === null || isVerdictView(v.verdict)) &&
     (r === null || (isObj(r) && typeof r.close_failed === 'boolean' && typeof r.denial_limit === 'boolean' &&
       typeof r.closing === 'boolean')) &&
-    (f === null || (isObj(f) && oneOf(REVIEW_FAILURE_CODES, f.code) && (f.detail === null || typeof f.detail === 'string')));
+    (f === null || (isObj(f) && oneOf(REVIEW_FAILURE_CODES, f.code) && (f.detail === null || typeof f.detail === 'string') &&
+      (f.agent === undefined || typeof f.agent === 'string')));
 }
 
 function requireTauri(command: string): void {

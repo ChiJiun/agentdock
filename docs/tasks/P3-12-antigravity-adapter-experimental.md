@@ -169,7 +169,7 @@ PR 3:
 11. Write the PR 3 tests of §6.
 12. `check_launch_rules`: the first argument, and the real names of the launch paths, so all enforcement points get both.
 13. `mode_guard.rs`: remember in which way the current switch was reported. The event loop handles the reports that arrived before the answer of a reset before it counts the reset as accepted.
-14. A prompt counts as waiting from the hand-over (under the task lock) until its S05 is committed or it is refused. `implementation_done` checks it before the commit of the user's changes and inside the T13 transaction; `prompt` refuses a second one; `stop_turn` withdraws it. `task_sessions` reports it, so the composer offers Stop.
+14. A prompt counts as waiting from the hand-over (under the task lock) until its S05 is committed or it is refused. `implementation_done` checks it before the commit of the user's changes and inside the T13 transaction; `prompt` refuses a second one; `stop_turn` withdraws it, and it no longer waits when `stop_turn` returns. `task_sessions` reports it (read before the session states), so the composer offers Stop.
 15. The confirmation text, `docs/compatibility/acp-agents.md`, `docs/release/known-limitations.md`.
 
 PR 4:
@@ -224,6 +224,8 @@ PR 3:
 | `a_switch_reported_in_both_ways_counts_once_in_either_order`, `repeated_options_during_resets_exhaust_the_guard`, `another_switch_counts_however_it_is_reported`, `switch_reported_twice_counts_once` | the counting of §1 |
 | `waiting_prompt_blocks_implementation_done`, `prompt_handed_over_before_t13_blocks_it` | `NotIdle`, the task stays `running`; after the turn it can enter `verifying` |
 | `prompt_waits_until_its_turn_is_written` | the event loop held right before S05: the prompt still counts as waiting and the session is `idle` |
+| `stop_withdraws_the_opening_prompt`, `a_prompt_withdrawn_while_it_starts_waits_until_its_turn_is_written` | nothing waits when Stop returns, although the withdrawn prompt has not reached the event loop; a prompt the loop had already accepted waits until its S05 and its turn is cancelled |
+| `review_flow.rs`: `antigravity_reviewer_is_in_default_mode_before_its_brief`, `an_old_antigravity_reviewer_is_refused_before_session_new`, `an_antigravity_reviewer_that_keeps_leaving_default_mode_is_closed` | the same rules for a reviewer: `set_mode(default)` before the brief; an old version → no `session/new`, `launch_failed` with both versions, the task stays in `review`; the fourth switch → T30, no verdict, no process left |
 | `stop_withdraws_the_waiting_prompt`, `withdrawn_prompts_never_reach_the_agent` | the withdrawn text is not in the mock's log; a second Stop → `NoLiveTurn`; a later prompt is sent |
 | `refused_reset_closes_the_pending_approval`, `task_can_be_resumed_after_a_failed_reset`, `refused_prompt_pauses_only_the_run_of_its_session` | the approval is `cancelled`, the session `failed` with `agent_mode_reset_failed`, the task `interrupted{session_unavailable}` and resumable; a refusal for a replaced session does not pause the task |
 | `AdapterSettings.test.tsx`, `TaskSessionPane.test.tsx`, `waiting_prompt_marks_the_live_session` | the reason, the fix and the temp folder point in both languages; Stop is offered while a sent prompt waits |

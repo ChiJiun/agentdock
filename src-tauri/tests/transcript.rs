@@ -7,8 +7,9 @@ use agentdock_core::{
     AdapterId, EventEnvelope, SessionId, SessionOutcome, SessionRole, SessionState, SCHEMA_VERSION,
 };
 use agentdock_desktop::commands::transcript::{
-    build_items, mark_waiting, session_views, task_sessions_of, transcript_page_of, Delivery,
-    NoticeCode, TranscriptError, TranscriptItem, TranscriptPage, MAX_ITEM_TEXT, SHORTENED,
+    build_items, session_views, task_sessions_of, task_sessions_waiting, transcript_page_of,
+    Delivery, NoticeCode, TranscriptError, TranscriptItem, TranscriptPage, MAX_ITEM_TEXT,
+    SHORTENED,
 };
 use agentdock_store::{NewEvent, OpenOptions, Store, TaskSessionRow};
 use serde_json::{json, Value};
@@ -861,15 +862,52 @@ fn task_sessions_after_repair_relaunch() {
 fn waiting_prompt_marks_the_live_session() {
     let temp = Temp::new("waiting");
     let store = replay(&temp, "06-crash-unknown-push");
-    let views = || task_sessions_of(&store, "tsk_01JDQ006000000000000000001").unwrap();
+    let task = "tsk_01JDQ006000000000000000001";
+    let views = || task_sessions_of(&store, task).unwrap();
     let live = views().iter().position(|v| v.live).unwrap();
-    let marked = mark_waiting(views(), |_| true);
+    let marked = task_sessions_waiting(&store, task, |_| true).unwrap();
     for (i, view) in marked.iter().enumerate() {
         let json = serde_json::to_value(view).unwrap();
         let want = (i == live).then_some(&serde_json::Value::Bool(true));
         assert_eq!(json.get("prompt_waiting"), want, "{json}");
     }
-    assert_eq!(mark_waiting(views(), |_| false), views());
+    let none = task_sessions_waiting(&store, task, |_| false).unwrap();
+    assert_eq!(none, views());
+}
+
+/// The waiting turn starts while the view is read: the session is shown waiting or `active`, never
+/// as idle with nothing on its way.
+#[test]
+fn a_turn_that_starts_during_the_read_is_never_shown_as_idle() {
+    let temp = Temp::new("waiting-race");
+    let store = Store::open(temp.opts()).unwrap();
+    let mut events = fixture_lines("01-happy-path-pr").into_iter();
+    // Up to the idle session of the running task; the next two events start its turn.
+    for line in events.by_ref().take(6) {
+        store
+            .replay_fixture_event(serde_json::from_value(line).unwrap())
+            .unwrap();
+    }
+    let turn: Vec<Value> = events.take(2).collect();
+    let task = turn[0]["task_id"].as_str().unwrap().to_owned();
+    let idle = &task_sessions_of(&store, &task).unwrap()[0];
+    assert_eq!((idle.live, idle.state), (true, SessionState::Idle));
+    // The answer after the turn started, as `TaskService::prompt_waiting` gives it.
+    let started = |_: &SessionId| {
+        for line in &turn {
+            store
+                .replay_fixture_event(serde_json::from_value(line.clone()).unwrap())
+                .unwrap();
+        }
+        false
+    };
+    let view = task_sessions_waiting(&store, &task, started)
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        (view.prompt_waiting, view.state),
+        (false, SessionState::Active)
+    );
 }
 
 #[test]

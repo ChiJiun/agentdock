@@ -320,7 +320,8 @@ fn agy_session_result(start: &str) -> Value {
            "modes": {"currentModeId": start, "availableModes": modes}})
 }
 
-/// `--arg <version>[;start=<mode>][;reset=refuse|slow][;hold=<file>][;mirror=option]`.
+/// `--arg <version>[;start=<mode>][;reset=refuse|slow][;hold=<file>][;mirror=option][;drift=<n>]
+/// [;verdict=<json>]` (no `;` in the JSON).
 struct AgyOptions<'a> {
     version: Option<&'a str>,
     /// `currentModeId` of the `session/new` answer (default `auto`, as the real CLI).
@@ -331,6 +332,10 @@ struct AgyOptions<'a> {
     hold: Option<&'a str>,
     /// A drift is reported by the `mode` config option too, right before its reset is answered.
     mirror: bool,
+    /// Drifts of every turn that has no `DRIFT` line.
+    drift: usize,
+    /// The verdict block of a prompt with a `Verdict nonce`, as `--arg` of `scripted`.
+    verdict: Option<&'a str>,
 }
 
 impl<'a> AgyOptions<'a> {
@@ -342,6 +347,8 @@ impl<'a> AgyOptions<'a> {
             reset: None,
             hold: None,
             mirror: false,
+            drift: 0,
+            verdict: None,
         };
         for part in parts {
             match part.split_once('=') {
@@ -349,6 +356,8 @@ impl<'a> AgyOptions<'a> {
                 Some(("reset", how)) => options.reset = Some(how),
                 Some(("hold", file)) => options.hold = Some(file),
                 Some(("mirror", "option")) => options.mirror = true,
+                Some(("drift", n)) => options.drift = n.parse().unwrap_or_else(|_| exit(2)),
+                Some(("verdict", json)) => options.verdict = Some(json),
                 _ => {
                     eprintln!("mock-agent: unknown agy-like option {part}");
                     exit(2);
@@ -426,12 +435,9 @@ fn agy_drift(ctx: &Ctx, n: usize) {
 /// `DRIFT-WHEN: <file>` the mode drifts once while that request is unanswered, when the file
 /// exists. Without `REVIEW` the turn follows the `scripted` directives.
 fn agy_prompt(ctx: &Ctx, id: &Value, text: &str) {
-    let count = |name| {
-        directive(text, name)
-            .and_then(|n| n.parse::<usize>().ok())
-            .unwrap_or(0)
-    };
-    agy_drift(ctx, count("DRIFT"));
+    let count = |name| directive(text, name).and_then(|n| n.parse::<usize>().ok());
+    let drift = AgyOptions::parse(ctx.arg.as_deref()).drift;
+    agy_drift(ctx, count("DRIFT").unwrap_or(drift));
     match directive(text, "REVIEW").and_then(|r| r.split_once(' ')) {
         Some((place, value)) => {
             let mut request = wire::request_permission(PERM_1, "call_1", "Run tests");
@@ -456,7 +462,7 @@ fn agy_prompt(ctx: &Ctx, id: &Value, text: &str) {
         }
         None => scripted(ctx, id, text),
     }
-    agy_drift(ctx, count("DRIFT-AFTER"));
+    agy_drift(ctx, count("DRIFT-AFTER").unwrap_or(0));
 }
 
 /// `configOptions` with categories `mode`, `model` (grouped values) and `thought_level`, plus
@@ -1080,11 +1086,15 @@ fn scripted_turn(ctx: &Ctx, id: &Value, text: &str) {
     let prompt_nonce = directive(text, "Verdict nonce");
     let on_cancel = directive(text, "ON-CANCEL").and_then(OnCancel::parse);
     let mark = directive(text, "ANSWER-MARK");
+    let verdict = match ctx.scenario {
+        Scenario::AgyLike => AgyOptions::parse(ctx.arg.as_deref()).verdict,
+        _ => ctx.arg.as_deref(),
+    };
     if let (Some(path), Some(_)) = (directive(text, "REVIEWER-EDIT-PATH"), prompt_nonce) {
         scripted_edit(ctx, id, path, on_cancel, mark);
     } else if let (Some(path), Some(_)) = (directive(text, "REVIEWER-READ-PATH"), prompt_nonce) {
         scripted_read(ctx, id, path, on_cancel);
-    } else if let (Some(nonce), Some(verdict)) = (prompt_nonce, ctx.arg.as_deref()) {
+    } else if let (Some(nonce), Some(verdict)) = (prompt_nonce, verdict) {
         // `--nonce` overrides the nonce found in the prompt.
         let n = ctx.nonce.as_deref().unwrap_or(nonce);
         send(&wire::text_chunk(&format!(

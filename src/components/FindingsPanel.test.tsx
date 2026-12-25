@@ -168,6 +168,25 @@ describe('FindingsPanel content', () => {
   });
 });
 
+describe('FindingsPanel sign-in', () => {
+  it.each([
+    ['en-US', 'The reviewer could not start: its agent needs you to sign in first.', 'Agent: Claude Code', 'Sign in with this agent’s own CLI in a terminal, then run the review again.'],
+    ['zh-TW', '無法啟動 reviewer：它的 agent 需要你先登入。', 'Agent：Claude Code', '請在終端機用這個 agent 自己的 CLI 登入，再重新審查。'],
+  ] as const)('names the agent to sign in to (%s)', async (locale, reason, agent, next) => {
+    only({ ...EMPTY, failure: { code: 'auth_required', detail: 'Authentication required', agent: 'Claude Code' } });
+    const { page } = await render(task(), locale);
+    const failure = page.querySelector('.review-failure')!;
+    expect([...failure.querySelectorAll('p')].map(p => p.textContent)).toEqual([reason, agent, 'Authentication required', next]);
+    expect(button(page, catalogs[locale]['review.rerun'])!.disabled).toBe(false);
+  });
+
+  it('names no agent for any other failure', async () => {
+    only({ ...EMPTY, failure: { code: 'launch_failed', detail: null } });
+    const { page } = await render();
+    expect(page.textContent).not.toContain('Agent: ');
+  });
+});
+
 describe('FindingsPanel reviewer state', () => {
   it('reviewer_close_failed_says_pause_or_cancel', async () => {
     only({ ...EMPTY, reviewer: { close_failed: true, denial_limit: false, closing: false } });
