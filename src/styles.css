@@ -1676,6 +1676,7 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible 
 .update-settings { display: flex; flex-direction: column; gap: 10px; align-items: flex-start; }
 .update-settings-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .update-settings-switch { display: inline-flex; align-items: center; gap: 8px; }
+.update-settings-switch input[aria-disabled='true'] { opacity: .5; }
 .update-error { color: #f0b0a0; }
 .dogfood-summary { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 8px 16px; width: 100%; margin: 0; }
 .dogfood-summary dd { margin: 0; font-weight: 600; }
