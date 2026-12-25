@@ -324,6 +324,33 @@ describe('desktop shell (Tauri mode)', () => {
     expect(window.localStorage.getItem(SELECTED_PROJECT_KEY)).toBe('p3');
   });
 
+  it('a tier saved from the sidebar or from the New task dialog makes the shell read the projects again', async () => {
+    const inner = tauri.invoke.getMockImplementation()!;
+    tauri.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === 'project_tier_assess') {
+        const current = data.projects.find(p => p.project_id === args?.projectId)!.policy_tier;
+        return { ...tierFixture.view, current, suggested: 4, detector: 4, upgrade_suggested: current < 4 };
+      }
+      if (command === 'project_tier_set') {
+        data.projects = data.projects.map(p => p.project_id === args?.projectId ? { ...p, policy_tier: Number(args?.tier) } : p);
+        return args?.tier;
+      }
+      return inner(command, args);
+    });
+    const page = await render();
+    await click(button(page, 'Review'));
+    await click(q(page, '[role="dialog"] input[value="3"]'));
+    await click(button(page, 'Save tier'));
+    expect(q(page, '.project-row [data-tier-badge]')!.dataset.tierBadge).toBe('3');
+    expect(q(page, '.task-sidebar [data-tier-upgrade]')!.textContent).toContain('(now tier 3)');
+
+    await click(button(page, 'New task'));
+    await click(q(page, '[data-create-task] [data-tier-upgrade] button'));
+    await click(button(page, 'Save tier'));
+    expect(q(page, '[data-create-task] [data-tier-badge]')!.dataset.tierBadge).toBe('4');
+    expect(q(page, '[data-tier-upgrade]')).toBeNull();
+  });
+
   it('"Manage projects" opens Settings on the Projects section with the project list', async () => {
     const page = await render();
     await click(button(page, 'Manage projects'));
@@ -1572,6 +1599,80 @@ describe('P8-5b PR 1: Done, commit dialog, Re-run checks (Tauri mode)', () => {
     await summaries.release(0);
     expect(dialog(page)).toBeNull();
     expect(q(page, '#settings-section-title')).not.toBeNull();
+  });
+
+  describe('the tier dialog opened from the sidebar', () => {
+    let finishSave: () => void;
+    const review = (page: HTMLElement) => q(page, '.task-sidebar [data-tier-upgrade] button');
+    const tierDialog = (page: HTMLElement) => q(page, '[role="dialog"][aria-labelledby="policy-tier-title"]');
+
+    beforeEach(() => {
+      const base = tauri.invoke.getMockImplementation()!;
+      tauri.invoke.mockImplementation(async (c: string, a?: Record<string, unknown>) => {
+        if (c === 'project_tier_assess') return tierFixture.view;
+        if (c === 'project_tier_set') return new Promise(resolve => { finishSave = () => resolve(3); });
+        return base(c, a);
+      });
+    });
+
+    it('keeps a dirty summary that arrives meanwhile from opening the commit dialog; Done works again afterwards', async () => {
+      const page = await render();
+      await click(sidebarTask(page, 'Fix login'));
+      const summaries = pendingSummaries();
+      await click(button(page, 'Done — run checks'));
+      await click(review(page));
+      expect(tierDialog(page)).not.toBeNull();
+      await summaries.release(0);
+      expect(dialogs(page)).toHaveLength(1);
+      expect(tierDialog(page)).not.toBeNull();
+      expect(calls('task_done')).toEqual([]);
+      await escape(tierDialog(page));
+      expect(dialogs(page)).toHaveLength(0);
+      await click(button(page, 'Done — run checks'));
+      await summaries.release(1);
+      expect(dialog(page)).not.toBeNull();
+    });
+
+    it('a dirty summary that arrives while the tier is being saved leaves no inert page behind', async () => {
+      const page = await render();
+      await click(sidebarTask(page, 'Fix login'));
+      const summaries = pendingSummaries();
+      await click(button(page, 'Done — run checks'));
+      await click(review(page));
+      await click(button(page, 'Save tier'));
+      await summaries.release(0);
+      await act(async () => { finishSave(); });
+      await flush();
+      if (dialog(page)) await escape(dialog(page));
+      await flush();
+      expect(dialogs(page)).toHaveLength(0);
+      for (const child of q(page, '.app-shell')!.children) expect((child as HTMLElement).inert === true, child.className).toBe(false);
+    });
+
+    it('does not open over the commit dialog or the update dialog, and neither of the other sidebar dialogs opens over it', async () => {
+      dirty = true;
+      const page = await withUpdateBar();
+      await click(sidebarTask(page, 'Fix login'));
+      await click(button(page, 'Done — run checks'));
+      expect(dialog(page)).not.toBeNull();
+      await click(review(page));
+      expect(dialogs(page)).toHaveLength(1);
+      expect(tierDialog(page)).toBeNull();
+      await escape(dialog(page));
+
+      await click(review(page));
+      expect(tierDialog(page)).not.toBeNull();
+      expect(updateButton(page).disabled).toBe(true);
+      await click(button(page, 'New task'));
+      await click(button(page, 'Add project'));
+      expect(dialogs(page)).toHaveLength(1);
+      await escape(tierDialog(page));
+
+      await click(updateButton(page));
+      expect(q(page, '[data-update-dialog]')).not.toBeNull();
+      await click(review(page));
+      expect(tierDialog(page)).toBeNull();
+    });
   });
 
   it('a dirty summary that arrives while New task is sending opens no commit dialog, and the later result leaves no dialog bound to the old task', async () => {

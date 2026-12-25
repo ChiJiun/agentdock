@@ -5,6 +5,8 @@ import { adaptersList, lastAdapterReports, type AdapterConfig } from '../ipc/ada
 import type { ProjectView } from '../ipc/projects';
 import { TASK_ERROR_CODES, taskCreate } from '../ipc/tasks';
 import { ipcErrorCode } from '../ipc/trust';
+import { PolicyTierBadge } from './PolicyTierBadge';
+import { useTierUpgrade } from './TierUpgradeNotice';
 
 /** The backend (`MAX_OBJECTIVE_CHARS`) counts characters, not UTF-16 units. */
 export const OBJECTIVE_MAX = 20_000;
@@ -38,6 +40,8 @@ export interface CreateTaskFormProps {
   /** The new task, the project it was created in and the agent it uses; also called when the dialog was closed while the request ran. */
   onCreated: (taskId: string, projectId: string, adapterId: string) => void;
   onAddProject: () => void;
+  /** A project's tier was recorded here: read the projects again. */
+  onProjectsChanged?: () => void;
   onCancel?: () => void;
   /** True while the Add project dialog is open above this form; focus comes back here when it closes. */
   addProjectOpen?: boolean;
@@ -108,6 +112,10 @@ export function CreateTaskForm(props: CreateTaskFormProps) {
   useEffect(() => {
     if (lockedProject === null && fallbackProject !== '') setLockedProject(fallbackProject);
   }, [lockedProject, fallbackProject]);
+  const project = projects.find(p => p.project_id === projectId);
+  const tierUpgrade = useTierUpgrade({
+    project, disabled: busy, onChanged: props.onProjectsChanged, focusAfterSave: () => objectiveRef.current?.focus(),
+  });
   const list = adapters ?? [];
   const known = (id: string | null | undefined) => id != null && list.some(a => a.id === id) ? id : undefined;
   /** Without an explicit choice: last used and passed, any passed, last used and untested, any untested, else none (never a failed one). */
@@ -202,6 +210,8 @@ export function CreateTaskForm(props: CreateTaskFormProps) {
             : <><label htmlFor="create-task-project">{tr('tasks.create.project')}</label><select id="create-task-project" value={projectId} onChange={e => setProjectChoice(e.target.value)}>
               {projects.map(p => <option key={p.project_id} value={p.project_id}>{p.name}</option>)}
             </select></>}
+          {project !== undefined && <PolicyTierBadge tier={project.policy_tier}/>}
+          {tierUpgrade.notice}
         </div>
         <div className="adapter-field">
           {adaptersError
@@ -242,5 +252,6 @@ export function CreateTaskForm(props: CreateTaskFormProps) {
         </div>
       </form>
     </section>
+    {tierUpgrade.dialog}
   </div>;
 }
