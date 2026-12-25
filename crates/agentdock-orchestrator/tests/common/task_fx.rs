@@ -336,8 +336,9 @@ impl Fx {
                         .ok_or(ProjectUnavailable::NotRegistered)
                 }),
                 adapters: Arc::new(move |id: &AdapterId| {
-                    (id.as_str() == ADAPTER && !gone.load(Ordering::SeqCst))
-                        .then(|| adapter.lock().unwrap().clone())
+                    let adapter = adapter.lock().unwrap();
+                    (id.as_str() == adapter.id && !gone.load(Ordering::SeqCst))
+                        .then(|| adapter.clone())
                 }),
             },
             self.settings,
@@ -358,11 +359,12 @@ impl Fx {
     }
 
     pub async fn create_with_issue(&self, objective: &str, issue: Option<IssueRow>) -> TaskId {
+        let adapter_id = AdapterId::parse(&self.adapter.lock().unwrap().id).unwrap();
         self.svc()
             .create(NewTask {
                 project_id: self.project.clone(),
                 objective: objective.into(),
-                adapter_id: AdapterId::parse(ADAPTER).unwrap(),
+                adapter_id,
                 issue,
             })
             .await

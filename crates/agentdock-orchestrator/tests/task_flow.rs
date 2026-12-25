@@ -4225,6 +4225,68 @@ async fn delivered_repair_prompt_is_not_resent() {
     assert_replays(&fx.store);
 }
 
+/// The user stopped the handoff that was to resend the failures, after the resume released the task
+/// lock and before the handoff was sent: nothing was delivered (the user's own prompt is no
+/// delivery), so the next resume resends them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn withdrawn_handoff_is_resent_by_the_next_resume() {
+    // The second hand-over is the first resume's.
+    let (reached, release, hold) = gate_nth(2);
+    let prepared = Count::default();
+    let fx = Fx::with(
+        "repair-withdrawn",
+        hooks(TaskTestHooks {
+            // The round's own send never happens.
+            before_ensure: Some(Arc::new(|| Box::pin(std::future::pending()))),
+            after_hand_over_unlock: Some(hold),
+            after_prepare: Some(prepared.hook()),
+            ..TaskTestHooks::default()
+        }),
+    )
+    .await;
+    fx.write_checks(&[failing_check("unit", &[say("broke")], 1)]);
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    fx.svc().implementation_done(&task, None).await.unwrap();
+    fx.wait_events(&task, "T22", |evs| {
+        evs.iter().any(|e| e.payload["trigger"] == "checks_failed")
+    })
+    .await;
+    fx.svc().pause(&task).await.unwrap();
+    fx.svc().resume(&task).await.unwrap();
+    tokio::time::timeout(LONG, reached.notified())
+        .await
+        .expect("the resumed session was handed over");
+    fx.svc().stop_turn(&task).await.unwrap();
+    release.notify_one();
+    prepared.wait(2).await;
+    fx.svc().prompt(&task, "SAY: mine").await.unwrap();
+    fx.wait_events(&task, "the user's turn", |evs| prompts(evs).len() == 2)
+        .await;
+    fx.wait_session(&task, SessionState::Idle).await;
+    let evs = fx.task_events(&task);
+    let origins: Vec<_> = prompts(&evs)
+        .iter()
+        .map(|p| p.payload["origin"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        origins,
+        ["orchestrator", "user"],
+        "the handoff was not sent"
+    );
+
+    let handoff = fx.resume_and_handoff(&task).await;
+    assert_eq!(handoff.payload["origin"], "handoff");
+    let text = prompt_text(&handoff);
+    assert!(text.contains("Check: unit\nExit code: 1\n"), "{text}");
+    fx.wait_session(&task, SessionState::Idle).await;
+    let again = fx.resume_and_handoff(&task).await;
+    assert!(!prompt_text(&again).contains("Check:"), "sent once");
+    assert_eq!(fx.count_trigger(&task, "checks_failed"), 1, "no new round");
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
 /// The app stopped after T22 and before the repair prompt was sent: the session relaunched by
 /// the resume after the restart gets the failures with its handoff.
 #[test]

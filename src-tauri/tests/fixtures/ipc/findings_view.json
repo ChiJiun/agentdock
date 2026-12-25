@@ -28,10 +28,12 @@
     "failure": { "code": "not_sent_back", "detail": "the task was not sent back" }
   },
   "reviewer": { "close_failed": false, "denial_limit": true, "closing": true },
+  "sign_in_failure": { "code": "auth_required", "detail": "agent launch failed: Authentication required", "agent": "Claude Code" },
   "failure_codes": [
     "no_tested_commit",
     "prepare_failed",
     "launch_failed",
+    "auth_required",
     "turn_timeout",
     "not_recorded",
     "not_sent_back"

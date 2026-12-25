@@ -33,7 +33,7 @@ use super::verdict::new_nonce;
 use super::verify::shown_path;
 use super::{
     blocking, change, lock, phase_left, run_tx, transition_with_rules, PhaseExit, ProjectServices,
-    ReviewFault, ShutdownSite, TaskError, TaskGuard, TaskService,
+    ReviewFault, ShutdownSite, TaskError, TaskFailureCode, TaskGuard, TaskService,
 };
 use crate::approvals::CancelActor;
 use crate::publish::tested_checkpoint;
@@ -262,6 +262,8 @@ struct Prepared {
     cfg: SessionConfig,
     brief: String,
     adapter_id: AdapterId,
+    /// The adapter's label.
+    agent: String,
     secrets: Vec<String>,
 }
 
@@ -358,7 +360,7 @@ impl TaskService {
             Ok(Some(prepared)) => prepared,
             Ok(None) => return Ok(()),
             Err(e) => {
-                self.fail_round(task, generation, ReviewFailureCode::PrepareFailed, &e)
+                self.fail_round(task, generation, ReviewFailureCode::PrepareFailed, &e, None)
                     .await;
                 return Err(e);
             }
@@ -367,6 +369,7 @@ impl TaskService {
             cfg,
             brief,
             adapter_id,
+            agent,
             secrets,
         } = prepared;
         let session = cfg.session_id.clone();
@@ -385,6 +388,7 @@ impl TaskService {
                     self.drop_round(task, generation).await;
                     return Ok(());
                 }
+                let failed = self.launch_failure(session, &e).await.failure.code;
                 let e = match e {
                     OrchestratorError::DispatchRefused(refusal) => {
                         let paused = self
@@ -400,8 +404,12 @@ impl TaskService {
                     }
                     e => TaskError::Session(e),
                 };
-                self.fail_round(task, generation, ReviewFailureCode::LaunchFailed, &e)
-                    .await;
+                let (code, agent) = if failed == TaskFailureCode::AuthRequired.as_str() {
+                    (ReviewFailureCode::AuthRequired, Some(agent))
+                } else {
+                    (ReviewFailureCode::LaunchFailed, None)
+                };
+                self.fail_round(task, generation, code, &e, agent).await;
                 return Err(e);
             }
         };
@@ -663,6 +671,7 @@ impl TaskService {
             cfg,
             brief,
             adapter_id,
+            agent: adapter.label,
             secrets,
         }))
     }
@@ -1088,10 +1097,11 @@ impl TaskService {
         generation: u64,
         code: ReviewFailureCode,
         error: &TaskError,
+        agent: Option<String>,
     ) {
         let guard = self.lock_task(task).await;
         if self.round_registered(task, generation) {
-            self.set_review_failure(&guard, code, Some(error));
+            self.set_review_failure_of(&guard, code, Some(error), agent);
         }
         self.remove_round(&guard, generation);
         self.unregister_launch(task, generation);

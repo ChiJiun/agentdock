@@ -238,6 +238,7 @@ function Panel({ task, onChanged, drafts }: PanelProps): ReactElement {
       {phase === 'running' && <p><small>{tr('review.runningLimit')}</small></p>}
       {failure !== null && <div className="review-failure">
         <p>{tr(`review.failure.${failure.code}`)}</p>
+        {failure.agent !== undefined && <p>{tr('review.failure.agent', { agent: failure.agent })}</p>}
         {failure.detail !== null && <p className="finding-detail">{failure.detail}</p>}
         {canAct && <p>{tr(`review.failure.${failure.code}.nextStep`)}</p>}
       </div>}

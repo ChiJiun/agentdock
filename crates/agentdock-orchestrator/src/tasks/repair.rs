@@ -25,8 +25,8 @@ use agentdock_core::payload::check::CheckFinishState;
 use agentdock_core::payload::common::ArtifactRef;
 use agentdock_core::payload::CheckFinishedPayload;
 use agentdock_core::{
-    ActorKind, CheckOrigin, SessionOutcome, SessionRole, SessionState, TaskId, TaskState,
-    TaskTrigger,
+    ActorKind, CheckOrigin, SessionId, SessionOutcome, SessionRole, SessionState, TaskId,
+    TaskState, TaskTrigger,
 };
 use agentdock_policy::path_scope::{PathIntent, ScopeDecision, WorkspaceScope};
 use agentdock_store::Tx;
@@ -243,6 +243,29 @@ pub(super) fn last_change_seq(tx: &Tx<'_>, task: &TaskId) -> Result<i64, TaskErr
             |r| r.get(0),
         )
         .map_err(sqlite!())
+}
+
+/// Whether the task's latest state change is a round (T22, T27, T38) written after `session` had
+/// ended by itself: [`TaskService::send_to_implementation`] of that round replaces the session.
+pub(super) fn relaunched_by_round(
+    tx: &Tx<'_>,
+    task: &TaskId,
+    session: &SessionId,
+) -> Result<bool, TaskError> {
+    let ended: Option<i64> = tx
+        .sql()
+        .query_row(
+            "SELECT MAX(seq) FROM events WHERE session_id = ?1 \
+             AND type = 'session.state_changed' \
+             AND json_extract(envelope_json, '$.payload.to') IN ('disconnected', 'failed')",
+            [session.as_str()],
+            |r| r.get(0),
+        )
+        .map_err(sqlite!())?;
+    let changes = state_changes(tx, task)?;
+    Ok(changes.last().is_some_and(|last| {
+        phase_of(&last.trigger).is_some() && ended.is_some_and(|ended| ended < last.seq)
+    }))
 }
 
 /// Whether a prompt of the orchestrator (`origin` `orchestrator` or `handoff`) was submitted to a

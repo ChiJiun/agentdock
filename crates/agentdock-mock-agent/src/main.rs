@@ -154,13 +154,14 @@ fn spawn_reader(record: Option<PathBuf>) -> Receiver<Msg> {
     rx
 }
 
-/// A file that cannot be written ends the mock with exit code 3.
+/// In one write: a test that reads the file meanwhile never sees half a line. A file that cannot be
+/// written ends the mock with exit code 3.
 fn record_line(path: &std::path::Path, v: &Value) {
     let written = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
-        .and_then(|mut f| writeln!(f, "{v}").and_then(|()| f.flush()));
+        .and_then(|mut f| f.write_all(format!("{v}\n").as_bytes()));
     if written.is_err() {
         exit(3);
     }

@@ -29,6 +29,7 @@ use agentdock_policy::path_scope::{PathIntent, ScopeDecision};
 use agentdock_store::{SessionRow, Tx};
 use tokio::sync::watch;
 
+use super::repair::relaunched_by_round;
 use super::{
     append_task_event, blocking, change, is_active, lock, phase_left, prompts, run_tx, transition,
     transition_with_rules, PhaseExit, ProjectServices, ProjectUnavailable, ShutdownSite, TaskError,
@@ -1034,7 +1035,9 @@ impl TaskService {
     /// current coding session: `running` → T14, `preparing` → T09 (`adapter_disconnected` by the
     /// adapter for an exit, `auth_required` by the adapter when the session failed with that
     /// code, `session_unavailable` by the orchestrator for any other protocol error). A failed
-    /// session's message is the interruption's `detail`.
+    /// session's message is the interruption's `detail`. A session that ended before the
+    /// round (T22, T27, T38) that made the task `running` again writes nothing: that round relaunches
+    /// it.
     fn spawn_watcher(&self, task: TaskId, rt: &SessionRuntime) {
         let mut closed = rt.unexpected_close();
         let session = rt.session_id().clone();
@@ -1112,6 +1115,9 @@ impl TaskService {
             run_tx(&store, |tx| {
                 let row = tx.task(&id)?.ok_or(TaskError::NotFound)?;
                 if !matches!(row.state, TaskState::Running | TaskState::Preparing) {
+                    return Ok(());
+                }
+                if relaunched_by_round(tx, &id, &session)? {
                     return Ok(());
                 }
                 let Some(phase) = phase_left(tx, &row)? else {
@@ -1380,6 +1386,89 @@ mod tests {
         );
         drop((svc, store));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The watcher takes the lock only after the T22 / T27: a session that had ended before it is
+    /// replaced by that round, one that ended after it leaves the task without an agent. T04 starts
+    /// no such round.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_watcher_leaves_the_task_to_the_round_that_relaunches() {
+        const FIRST_RUN: &str =
+            include_str!("../../../../docs/contracts/fixtures/01-happy-path-pr.jsonl");
+        const REPAIR: &str =
+            include_str!("../../../../docs/contracts/fixtures/04-disconnect-resume-reattach.jsonl");
+        const REVIEW: &str =
+            include_str!("../../../../docs/contracts/fixtures/08-review-loop-pause-children.jsonl");
+        // (fixture, events before the round, state the round leaves, trigger)
+        for (fixture, before, from, trigger) in [
+            (
+                FIRST_RUN,
+                5,
+                TaskState::Preparing,
+                TaskTrigger::SessionReady,
+            ),
+            (REPAIR, 24, TaskState::Verifying, TaskTrigger::ChecksFailed),
+            (
+                REVIEW,
+                28,
+                TaskState::Review,
+                TaskTrigger::ReviewBlockingFindings,
+            ),
+        ] {
+            for ended_first in [true, false] {
+                let (svc, store, dir) = service("late-watcher", Redactor::new(&[], &[]));
+                let events: Vec<agentdock_core::EventEnvelope> = fixture
+                    .lines()
+                    .take(before)
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                let task = events[0].task_id.clone().unwrap();
+                let mut exit = events
+                    .iter()
+                    .rfind(|e| e.payload["to"] == "idle" && e.session_id == events[2].session_id)
+                    .unwrap()
+                    .clone();
+                let session = exit.session_id.clone().unwrap();
+                exit.id = agentdock_core::EventId::generate();
+                exit.seq = 0;
+                exit.payload = serde_json::json!(
+                    { "from": "idle", "to": "disconnected", "trigger": "process_exited" });
+                for event in events {
+                    store.replay_fixture_event(event).unwrap();
+                }
+                let exits = || {
+                    let envelope = exit.clone();
+                    let append =
+                        |tx: &mut Tx<'_>| tx.append(agentdock_store::NewEvent { envelope });
+                    store.transact(append).unwrap();
+                };
+                if ended_first {
+                    exits();
+                }
+                run_tx(&store, |tx| {
+                    let p = change(from, TaskState::Running, trigger);
+                    transition(tx, &store, &task, p, ActorKind::Orchestrator, None)
+                })
+                .unwrap();
+                if !ended_first {
+                    exits();
+                }
+
+                let reason = CloseReason::ProcessExited { code: None };
+                svc.on_unexpected_close(&task, &session, reason)
+                    .await
+                    .unwrap();
+                let want = if ended_first && trigger != TaskTrigger::SessionReady {
+                    TaskState::Running
+                } else {
+                    TaskState::Interrupted
+                };
+                let row = store.task(&task).unwrap().unwrap();
+                assert_eq!(row.state, want, "{trigger:?}, ended first: {ended_first}");
+                drop((svc, store));
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
     }
 
     /// Every task failure goes through the app's redactor: its known secrets and home folders.

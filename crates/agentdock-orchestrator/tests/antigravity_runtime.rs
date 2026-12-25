@@ -597,6 +597,39 @@ async fn prompt_waits_until_its_turn_is_written() {
     s.close().await;
 }
 
+/// A withdrawal that comes after the event loop looked at the prompt's flag: the prompt waits until
+/// its S05 is committed, and the turn is then cancelled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_prompt_withdrawn_while_it_starts_waits_until_its_turn_is_written() {
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (open, opened) = std::sync::mpsc::channel::<()>();
+    let opened = Mutex::new(opened);
+    let s = launch_as("agy-late-stop", AGY, Some("1.5.30"), passive, |cfg| {
+        cfg.dispatch_gate = Some(Arc::new(move || {
+            entered_tx.send(()).unwrap();
+            opened.lock().unwrap().recv_timeout(LONG).unwrap();
+            Ok(())
+        }));
+    })
+    .await;
+    let withdraw = async {
+        tokio::task::block_in_place(|| entered.recv_timeout(LONG)).unwrap();
+        let mut withdraw = std::pin::pin!(s.rt().withdraw_waiting());
+        let early = tokio::time::timeout(Duration::from_millis(200), &mut withdraw).await;
+        let seen = (s.rt().prompt_waiting(), s.env.session_state(&s.sid));
+        open.send(()).unwrap();
+        withdraw.await.unwrap();
+        assert!(early.is_err(), "the event loop was held");
+        seen
+    };
+    let prompt = s.rt().prompt("TICKS: 6000 100", PromptOrigin::Orchestrator);
+    let (turn, seen) = tokio::join!(prompt, withdraw);
+    assert_eq!(turn.unwrap().1, StopReason::Cancelled);
+    assert_eq!(seen, (true, SessionState::Idle));
+    assert!(!s.rt().prompt_waiting());
+    s.close().await;
+}
+
 // ---- tasks ------------------------------------------------------------------------------------
 
 /// A `TaskService` over a source repository, its worktrees and one `antigravity` adapter whose
@@ -859,7 +892,8 @@ impl Fx {
     async fn running_idle(&self) -> (TaskId, SessionId) {
         let task = self.try_create().await.unwrap();
         self.wait("the first turn's end", |fx| {
-            fx.sessions_idle(&task) && fx.prompts(&task).len() == 1
+            // In this order: before its S05 the session is idle too.
+            fx.prompts(&task).len() == 1 && fx.sessions_idle(&task)
         })
         .await;
         assert_eq!(self.state(&task), TaskState::Running);
@@ -1457,12 +1491,25 @@ async fn done_cannot_overtake_the_opening_prompt() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stop_withdraws_the_opening_prompt() {
-    let (fx, task, session, release) =
-        before_the_opening_prompt("agy-stop-opening", TaskTestHooks::default()).await;
+    let prepared = Arc::new(Notify::new());
+    let hooks = TaskTestHooks {
+        after_prepare: Some({
+            let prepared = prepared.clone();
+            Arc::new(move || {
+                prepared.notify_one();
+                Box::pin(async {})
+            })
+        }),
+        ..TaskTestHooks::default()
+    };
+    let (fx, task, session, release) = before_the_opening_prompt("agy-stop-opening", hooks).await;
     fx.svc.stop_turn(&task).await.unwrap();
+    // The withdrawn prompt has not reached the event loop, and nothing waits already.
+    assert!(!fx.svc.prompt_waiting(&session));
+    let again = fx.svc.stop_turn(&task).await;
+    assert!(matches!(again, Err(TaskError::NoLiveTurn)), "{again:?}");
     release.notify_one();
-    fx.wait("the withdrawal", |fx| !fx.svc.prompt_waiting(&session))
-        .await;
+    reached(&prepared).await;
     fx.svc.prompt(&task, "SAY: mine").await.unwrap();
     fx.wait("the user's turn", |fx| {
         !fx.prompts(&task).is_empty() && fx.sessions_idle(&task)

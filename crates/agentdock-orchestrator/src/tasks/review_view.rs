@@ -81,6 +81,9 @@ pub struct ReviewFailure {
     pub code: ReviewFailureCode,
     /// The error's own text, redacted and cut; `None` when the code says it all.
     pub detail: Option<String>,
+    /// The label of the agent to sign in to; `Some` exactly for `AuthRequired`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 /// IPC-only (mirrored by `findings_view.json` `failure_codes`).
@@ -93,6 +96,8 @@ pub enum ReviewFailureCode {
     PrepareFailed,
     /// The reviewer session did not start.
     LaunchFailed,
+    /// The agent refused the launch with ACP `auth_required`: the user has to sign in first.
+    AuthRequired,
     /// The reviewer did not end its turn in time and was stopped.
     TurnTimeout,
     /// The reviewer's result could not be stored.
@@ -102,10 +107,11 @@ pub enum ReviewFailureCode {
 }
 
 impl ReviewFailureCode {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::NoTestedCommit,
         Self::PrepareFailed,
         Self::LaunchFailed,
+        Self::AuthRequired,
         Self::TurnTimeout,
         Self::NotRecorded,
         Self::NotSentBack,
@@ -118,9 +124,11 @@ impl ReviewFailureCode {
     fn has_own_verdict(self) -> bool {
         match self {
             Self::TurnTimeout | Self::NotSentBack => true,
-            Self::NoTestedCommit | Self::PrepareFailed | Self::LaunchFailed | Self::NotRecorded => {
-                false
-            }
+            Self::NoTestedCommit
+            | Self::PrepareFailed
+            | Self::LaunchFailed
+            | Self::AuthRequired
+            | Self::NotRecorded => false,
         }
     }
 }
@@ -352,12 +360,27 @@ impl TaskService {
         code: ReviewFailureCode,
         error: Option<&TaskError>,
     ) {
+        self.set_review_failure_of(guard, code, error, None);
+    }
+
+    /// [`TaskService::set_review_failure`] with [`ReviewFailure::agent`].
+    pub(super) fn set_review_failure_of(
+        &self,
+        guard: &TaskGuard,
+        code: ReviewFailureCode,
+        error: Option<&TaskError>,
+        agent: Option<String>,
+    ) {
         let detail = error.map(|e| {
             let text = self.inner.deps.redactor.redact_text(&e.to_string()).value;
             clean_text(&text).chars().take(DETAIL_CHARS).collect()
         });
-        lock(&self.inner.review_failures)
-            .insert(guard.task.clone(), ReviewFailure { code, detail });
+        let failure = ReviewFailure {
+            code,
+            detail,
+            agent,
+        };
+        lock(&self.inner.review_failures).insert(guard.task.clone(), failure);
     }
 
     pub(crate) fn clear_review_failure(&self, guard: &TaskGuard) {

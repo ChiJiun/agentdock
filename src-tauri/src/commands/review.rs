@@ -204,9 +204,19 @@ mod tests {
             failure: Some(ReviewFailure {
                 code: ReviewFailureCode::NotSentBack,
                 detail: Some("the task was not sent back".into()),
+                agent: None,
             }),
         };
         assert_eq!(serde_json::to_value(&view).unwrap(), fixture["view"]);
+        let sign_in = ReviewFailure {
+            code: ReviewFailureCode::AuthRequired,
+            detail: Some("agent launch failed: Authentication required".into()),
+            agent: Some("Claude Code".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(sign_in).unwrap(),
+            fixture["sign_in_failure"]
+        );
         let reviewer = ReviewerStatus {
             close_failed: false,
             denial_limit: true,

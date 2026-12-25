@@ -727,9 +727,10 @@ impl WaitingPrompts {
     }
 }
 
-/// A prompt on its way ([`SessionRuntime::announce_prompt`]). Dropped only after its S05 is
-/// committed or it is refused: whoever sees no waiting prompt and *then* reads an idle session
-/// knows that no earlier prompt can still start a turn.
+/// A prompt on its way ([`SessionRuntime::announce_prompt`]). It stops waiting only after its S05
+/// is committed, it is refused or it can only be refused ([`SessionRuntime::withdraw_waiting`]):
+/// whoever sees no waiting prompt and *then* reads an idle session knows that no earlier prompt can
+/// still start a turn.
 pub(crate) struct WaitingPrompt {
     all: Arc<WaitingPrompts>,
     withdrawn: Arc<AtomicBool>,
@@ -2550,16 +2551,23 @@ impl SessionRuntime {
         !self.shared.waiting.list().is_empty()
     }
 
-    /// Withdraws the prompts that wait now (`Err(Withdrawn)`, never written or sent). A turn that
-    /// one of them started meanwhile is cancelled.
+    /// Withdraws the prompts that wait now (`Err(Withdrawn)`, never written or sent): none of them
+    /// waits any more when this returns. A turn that one of them started meanwhile is cancelled.
     pub async fn withdraw_waiting(&self) -> Result<(), OrchestratorError> {
-        for flag in self.shared.waiting.list().iter() {
+        let withdrawn = self.shared.waiting.list().clone();
+        for flag in &withdrawn {
             flag.store(true, Ordering::SeqCst);
         }
         let (reply, answer) = oneshot::channel();
         if self.cmds.send(LoopCmd::Withdraw { reply }).is_ok() {
             let _ = answer.await;
         }
+        // Only after the loop answered: a prompt whose flag it had already read has written its
+        // S05 by then, and one that has not reached the loop yet will be refused there.
+        self.shared
+            .waiting
+            .list()
+            .retain(|flag| !withdrawn.iter().any(|w| Arc::ptr_eq(w, flag)));
         self.cancel().await
     }
 
