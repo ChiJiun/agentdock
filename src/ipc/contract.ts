@@ -82,6 +82,10 @@ export const INTERRUPTION_REASONS = [
 ] as const;
 export type InterruptionReason = typeof INTERRUPTION_REASONS[number];
 
+/** `/$defs/AttentionKind` (P8-2). */
+export const ATTENTION_KINDS = ['needs_reply', 'needs_review', 'background'] as const;
+export type AttentionKind = typeof ATTENTION_KINDS[number];
+
 /** `/$defs/AttentionReason` (P8-3a; `TaskView.attention_reason`). */
 export const ATTENTION_REASONS = [
   'approval_pending', 'agent_turn_ended', 'output_limited', 'session_unavailable', 'phase_decision_pending',

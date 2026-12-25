@@ -37,7 +37,7 @@ pub(crate) async fn attention_list_in(state: &AppState) -> Result<AttentionView,
     when_ready(state, move || attention_view(&store)).await
 }
 
-fn attention_view(store: &Store) -> Result<AttentionView, IpcError> {
+pub fn attention_view(store: &Store) -> Result<AttentionView, IpcError> {
     // Head first: a write between the two reads only makes head_seq older than the items, which
     // makes the caller refresh once more; never the other way round.
     let head_seq = store.head_seq(store.authority()).map_err(read_error)?;

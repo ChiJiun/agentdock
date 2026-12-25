@@ -1,6 +1,7 @@
 //! Typed IPC commands. The frontend only reaches Rust through these (docs/architecture.md line 28).
 
 pub mod acceptance;
+pub mod acknowledge;
 pub mod adapter_test;
 pub mod approvals;
 pub mod attention;

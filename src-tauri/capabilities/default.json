@@ -11,6 +11,7 @@
     "allow-adapter-launch-preview",
     "allow-startup-status",
     "allow-attention-list",
+    "allow-acknowledge-opened",
     "allow-workspace-trust-status",
     "allow-workspace-trust-confirm",
     "allow-workspace-trust-revoke",

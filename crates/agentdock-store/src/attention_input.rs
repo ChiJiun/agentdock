@@ -12,7 +12,7 @@ use rusqlite::{Row, Transaction};
 
 use crate::error::busy_or;
 use crate::projector::wire;
-use crate::{Result, Store};
+use crate::{Result, Store, Tx};
 
 /// `sessions.last_stop` value for [`LastStop::OutputLimited`] (validate_fixtures.py
 /// `session_state_changed`).
@@ -161,6 +161,13 @@ fn read(tx: &Transaction<'_>) -> rusqlite::Result<AttentionInput> {
         operations,
         checks,
     })
+}
+
+impl Tx<'_> {
+    /// [`Store::attention_input`] as seen by this transaction.
+    pub fn attention_input(&self) -> Result<AttentionInput> {
+        Ok(read(self.sql())?)
+    }
 }
 
 impl Store {

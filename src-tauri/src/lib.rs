@@ -33,6 +33,7 @@ pub fn run() {
             commands::adapter_test::adapter_launch_preview,
             commands::startup::startup_status,
             commands::attention::attention_list,
+            commands::acknowledge::acknowledge_opened,
             commands::trust::workspace_trust_status,
             commands::trust::workspace_trust_confirm,
             commands::trust::workspace_trust_revoke,

@@ -1,0 +1,28 @@
+{
+  "view": {
+    "items": [
+      {
+        "kind": "needs_reply",
+        "reason": "approval_pending",
+        "task_id": "tsk_01JDQ014000000000000000001",
+        "session_id": "ses_01JDQ014000000000000000001",
+        "ref_id": "apr_01JDQ014000000000000000001"
+      },
+      {
+        "kind": "needs_review",
+        "reason": "child_result_unviewed",
+        "task_id": "tsk_01JDQ014000000000000000001",
+        "session_id": "ses_01JDQ014000000000000000002"
+      },
+      {
+        "kind": "needs_review",
+        "reason": "task_outcome_unviewed",
+        "task_id": "tsk_01JDQ014000000000000000002"
+      },
+      { "kind": "background", "reason": "queued", "task_id": "tsk_01JDQ014000000000000000003" }
+    ],
+    "counts": { "needs_reply": 1, "needs_review": 2, "background": 1 },
+    "head_seq": 42
+  },
+  "ack_results": ["written", "already_acknowledged", "not_terminal"]
+}
