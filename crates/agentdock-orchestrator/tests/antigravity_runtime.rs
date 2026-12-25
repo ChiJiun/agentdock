@@ -608,6 +608,8 @@ struct Fx {
     exe: PathBuf,
     record: PathBuf,
     adapter: Arc<Mutex<AdapterConfig>>,
+    /// Added to the command of every launch: the entry itself may hold only `acp`.
+    mock_args: Arc<Mutex<Vec<String>>>,
     gone: Arc<AtomicBool>,
     app_data: PathBuf,
     /// Declared last: the store is closed before the directory is removed.
@@ -660,8 +662,13 @@ fn isolate_git_env() {
 
 impl Fx {
     async fn new(tag: &str, mut hooks: TaskTestHooks) -> Fx {
-        // As in `launch_as`: git may be slow while `hold` leaves the reset unanswered.
-        hooks.edit_launch = Some(Arc::new(|cfg| cfg.timeouts.new_session = LONG));
+        let mock_args: Arc<Mutex<Vec<String>>> = Arc::default();
+        let extra = mock_args.clone();
+        hooks.edit_launch = Some(Arc::new(move |cfg| {
+            // As in `launch_as`: git may be slow while `hold` leaves the reset unanswered.
+            cfg.timeouts.new_session = LONG;
+            cfg.command.args.extend(extra.lock().unwrap().clone());
+        }));
         warnings();
         isolate_git_env();
         let dir = TempDir::new(tag);
@@ -742,18 +749,18 @@ impl Fx {
 
         let exe = unique_mock_copy(&dir, tag);
         let record = app_data.join("received.ndjson");
-        let args = ["acp", "--scenario", "agy-like", "--arg", "1.5.30"];
+        *mock_args.lock().unwrap() = ["--scenario", "agy-like", "--arg", "1.5.30", "--record"]
+            .into_iter()
+            .map(str::to_owned)
+            .chain([record.to_string_lossy().into_owned()])
+            .collect();
         let adapter = Arc::new(Mutex::new(AdapterConfig {
             id: AGY.into(),
             label: "Antigravity".into(),
             launch: Launch::Executable {
                 program: exe.clone(),
             },
-            args: args
-                .into_iter()
-                .map(str::to_owned)
-                .chain(["--record".into(), record.to_string_lossy().into_owned()])
-                .collect(),
+            args: vec!["acp".into()],
             auth_env_names: vec![],
             extra_env: vec![],
             permission_mode: Some("default".into()),
@@ -789,6 +796,7 @@ impl Fx {
             exe,
             record,
             adapter,
+            mock_args,
             gone,
             app_data,
             _dir: dir,
@@ -801,7 +809,24 @@ impl Fx {
 
     /// `--arg` of the agents started from now on.
     fn mock_arg(&self, arg: &str) {
-        self.adapter.lock().unwrap().args[4] = arg.into();
+        self.mock_args.lock().unwrap()[3] = arg.into();
+    }
+
+    /// The arguments of the entry, as after an edit of `adapters.json`.
+    fn entry_args(&self, args: &[&str]) {
+        self.adapter.lock().unwrap().args = args.iter().map(|&a| a.to_owned()).collect();
+    }
+
+    /// The entry edited to run the program as a "Node" with `script` before `acp`, or as it was.
+    fn entry_script(&self, script: Option<&str>) {
+        let exe = self.exe.clone();
+        self.adapter.lock().unwrap().launch = match script {
+            Some(script) => Launch::NodeScript {
+                node: exe,
+                script: script.into(),
+            },
+            None => Launch::Executable { program: exe },
+        };
     }
 
     /// A `running` task whose session is idle in another mode; the reset is not answered until
@@ -948,13 +973,24 @@ async fn unconfirmed_terms_cannot_create_task() {
     let err = fx.try_create().await.unwrap_err();
     assert!(matches!(err, TaskError::AdapterNotAllowed), "{err:?}");
     fx.adapter.lock().unwrap().permission_mode = Some("default".into());
-    let good = fx.adapter.lock().unwrap().args.clone();
-    fx.adapter.lock().unwrap().args = vec!["/c".into(), "agy acp".into()];
-    let err = fx.try_create().await.unwrap_err();
-    assert!(matches!(err, TaskError::AdapterNotAllowed), "{err:?}");
+    for args in [&["/c", "agy acp"][..], &["acp", "--debug"], &[]] {
+        fx.entry_args(args);
+        let err = fx.try_create().await.unwrap_err();
+        assert!(matches!(err, TaskError::AdapterNotAllowed), "{err:?}");
+    }
+    fx.entry_args(&["acp"]);
+    for script in [
+        "--dangerously-skip-permissions",
+        "--gemini-dir=x",
+        "/c agy --dangerously-skip-permissions",
+    ] {
+        fx.entry_script(Some(script));
+        let err = fx.try_create().await.unwrap_err();
+        assert!(matches!(err, TaskError::AdapterNotAllowed), "{err:?}");
+    }
     assert!(all_events(&fx.store).is_empty(), "nothing was written");
 
-    fx.adapter.lock().unwrap().args = good;
+    fx.entry_script(None);
     let (task, _) = fx.running_idle().await;
     fx.finish(&task).await;
 }
@@ -976,6 +1012,15 @@ async fn unconfirmed_terms_block_resume() {
 
     fx.gone.store(false, Ordering::SeqCst);
     fx.confirm(Some(1));
+    fx.entry_args(&["acp", "--debug"]);
+    let err = fx.svc.resume(&task).await.unwrap_err();
+    assert!(matches!(err, TaskError::AdapterNotAllowed), "{err:?}");
+    fx.entry_args(&["acp"]);
+    fx.entry_script(Some("--gemini-dir=x"));
+    let err = fx.svc.resume(&task).await.unwrap_err();
+    assert!(matches!(err, TaskError::AdapterNotAllowed), "{err:?}");
+    assert_eq!(all_events(&fx.store).len(), before, "nothing was written");
+    fx.entry_script(None);
     fx.svc.resume(&task).await.unwrap();
     fx.wait("the handoff", |fx| {
         fx.prompts(&task) == ["orchestrator", "handoff"]
@@ -991,21 +1036,28 @@ async fn unconfirmed_terms_block_resume() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unconfirmed_terms_block_retry() {
     let fx = Fx::new("agy-retry", TaskTestHooks::default()).await;
-    let good = fx.adapter.lock().unwrap().args.clone();
     // A version that is refused after `initialize` fails the task.
     fx.mock_arg("1.5.29");
     let task = fx.try_create().await.unwrap();
     fx.wait_state(&task, TaskState::Failed).await;
     assert_eq!(received(&fx.record), ["initialize"]);
 
-    fx.adapter.lock().unwrap().args = good;
+    fx.mock_arg("1.5.30");
     fx.confirm(Some(2));
     let before = all_events(&fx.store).len();
     let err = fx.svc.retry(&task).await.unwrap_err();
     assert!(matches!(err, TaskError::AdapterTermsUnconfirmed), "{err:?}");
+    fx.confirm(Some(1));
+    fx.entry_args(&["acp", "--debug"]);
+    let err = fx.svc.retry(&task).await.unwrap_err();
+    assert!(matches!(err, TaskError::AdapterNotAllowed), "{err:?}");
+    fx.entry_args(&["acp"]);
+    fx.entry_script(Some("--gemini-dir=x"));
+    let err = fx.svc.retry(&task).await.unwrap_err();
+    assert!(matches!(err, TaskError::AdapterNotAllowed), "{err:?}");
     assert_eq!(all_events(&fx.store).len(), before, "nothing was written");
 
-    fx.confirm(Some(1));
+    fx.entry_script(None);
     fx.svc.retry(&task).await.unwrap();
     fx.wait_state(&task, TaskState::Running).await;
     fx.finish(&task).await;
@@ -1060,7 +1112,7 @@ async fn confirmation_removed_right_before_the_launch() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn confirmation_removed_blocks_repair_relaunch() {
-    for breaks_rule in [false, true] {
+    for broken in [None, Some("args"), Some("script")] {
         let (checked, release, hold) = hold_first();
         let hooks = TaskTestHooks {
             verify_before_lock: Some(hold),
@@ -1077,14 +1129,14 @@ async fn confirmation_removed_blocks_repair_relaunch() {
         })
         .await;
         let calls = received(&fx.record);
-        if breaks_rule {
-            fx.adapter.lock().unwrap().permission_mode = None;
-        } else {
-            fx.confirm(None);
+        match broken {
+            Some("args") => fx.entry_args(&["acp", "--debug"]),
+            Some(_) => fx.entry_script(Some("--gemini-dir=x")),
+            None => fx.confirm(None),
         }
         release.notify_one();
         fx.wait_state(&task, TaskState::Interrupted).await;
-        let code = if breaks_rule {
+        let code = if broken.is_some() {
             "adapter_not_allowed"
         } else {
             "adapter_terms_unconfirmed"
@@ -1094,7 +1146,8 @@ async fn confirmation_removed_blocks_repair_relaunch() {
         assert_eq!(received(&fx.record), calls, "nothing reached an agent");
         assert_eq!(fx.prompts(&task), ["orchestrator"]);
 
-        fx.adapter.lock().unwrap().permission_mode = Some("default".into());
+        fx.entry_args(&["acp"]);
+        fx.entry_script(None);
         fx.confirm(Some(1));
         fx.svc.resume(&task).await.unwrap();
         fx.wait("the handoff", |fx| {
