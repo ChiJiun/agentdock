@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentdock_core::attention::{derive_attention, AttentionReason};
+use agentdock_core::metrics::{decode_events, task_metrics};
 use agentdock_core::payload::check::CheckFinishState;
 use agentdock_core::payload::common::{
     AcpPermissionContext, AcpPermissionOption, AcpPermissionOptionKind, Failure,
@@ -1855,19 +1856,30 @@ async fn ci_repair_limit() {
     assert_replays(&fx.store);
 }
 
-/// The user's send-back is never refused by the limit, but it counts for the next round.
+/// The human interventions the dogfood metrics count for the task (P9-2a).
+fn interventions(fx: &PrFx) -> u32 {
+    let events = decode_events(fx.task_events(&fx.task));
+    task_metrics(&events).unwrap().human_interventions
+}
+
+/// The user's send-back is never refused by the limit, but it counts for the next round. Only the
+/// user's is a human intervention.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ci_send_back_ignores_the_repair_limit() {
     let mut fx = PrFx::published("ci-limit").await;
     fx.fx.settings.max_repair_rounds = 1;
+    let before = interventions(&fx);
     let fx = enter_ci(fx, every(50), vec![open_at(&sha(1)), failing("build")]).await;
     wait_t38s(&fx, 1).await;
+    assert_eq!(interventions(&fx), before, "sent back by itself");
     prompt(&fx, 0).await;
 
     let rows = checks(&[("ci", "build", "fail"), ("ci", "docs", "pending")]);
     next_round(&fx, 2, rows).await;
+    let before = interventions(&fx);
     fx.svc().ci_send_back(&fx.task, "Try it").await.unwrap();
     assert_eq!(t38s(&fx).len(), 2);
+    assert_eq!(interventions(&fx), before + 1, "one click");
     prompt(&fx, 1).await;
 
     next_round(&fx, 3, failing("lint")).await;
