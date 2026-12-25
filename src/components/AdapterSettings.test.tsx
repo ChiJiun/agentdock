@@ -244,6 +244,16 @@ describe('AdapterSettings', () => {
     expect(button(row(page), en['adapters.mode.propose'])).toBeTruthy();
   });
 
+  it('the texts about agents claim only what AgentDock does itself, not which mode an agent runs in', () => {
+    const claims = /never (starts|runs) an agent|always runs this agent|always apply|絕不會?(用|這樣|透過)|一律用「default」|一定會套用/;
+    for (const catalog of [en, zh]) {
+      expect(Object.entries(catalog).filter(([key, text]) => key.startsWith('adapters.') && claims.test(text))).toEqual([]);
+      for (const key of ['adapters.mode.forbidden', 'adapters.error.adapter_forbidden_mode'] as const) {
+        expect(catalog[key]).toMatch(/AgentDock (does not apply|不會套用)/);
+      }
+    }
+  });
+
   it('choosing a mode saves nothing until "Save mode" and the launch confirmation', async () => {
     const page = await render();
     await testConnection(page);
