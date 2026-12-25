@@ -49,8 +49,8 @@ pub mod trust_gate;
 
 pub use acceptance::{AcceptanceError, AcceptanceService, ChecklistInput};
 pub use approvals::{
-    timestamp_after, ApprovalError, ApprovalService, CancelActor, Clock, PendingApproval, Revealed,
-    SystemClock, UserDecision, DEFAULT_ACP_TTL,
+    timestamp_after, ApprovalError, ApprovalService, CancelActor, Clock, PendingApproval,
+    RefusalObserver, Revealed, SystemClock, UserDecision, DEFAULT_ACP_TTL,
 };
 pub use card_text::Segment;
 pub use client_fs::{agent_config_paths, ClientFsService, FsDenyReason};

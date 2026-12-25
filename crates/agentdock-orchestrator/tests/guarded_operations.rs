@@ -20,7 +20,7 @@ use agentdock_core::{
 use agentdock_orchestrator::card_text::flatten;
 use agentdock_orchestrator::{
     timestamp_after, ApprovalService, Clock, EffectOutcome, GuardError, OperationRequest,
-    PendingApproval, UserDecision, DEFAULT_ACP_TTL,
+    PendingApproval, RefusalObserver, UserDecision, DEFAULT_ACP_TTL,
 };
 
 /// The card's command with its markers written out (`card_text::flatten`).
@@ -1054,4 +1054,59 @@ async fn abort_refuses_started_pr_merge() {
     assert!(killed_events(&g).is_empty());
     assert_eq!(g.marker_writes(), 1);
     assert_replays(&g.store);
+}
+
+#[derive(Default)]
+struct RefusalCount(std::sync::atomic::AtomicUsize);
+
+impl RefusalObserver for RefusalCount {
+    fn on_refusal(&self, _: &TaskId, _: &agentdock_core::SessionId) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The denial limit is about an agent's permission requests: a host-policy approval that the
+/// user denies, a Deny rule denies or that expires is not a refusal for the observer.
+#[tokio::test(flavor = "multi_thread")]
+async fn host_policy_refusals_do_not_notify() {
+    let observed = |g: &G| {
+        let seen = Arc::new(RefusalCount::default());
+        g.svc
+            .set_refusal_observer(Arc::clone(&seen) as Arc<dyn RefusalObserver>);
+        seen
+    };
+    let notified = |seen: &RefusalCount| seen.0.load(std::sync::atomic::Ordering::SeqCst);
+
+    let g = setup("no notice user", IN_PR, None);
+    let seen = observed(&g);
+    let h = g.spawn(g.push(SHA2), write_marker(g.marker.clone()));
+    g.decide(UserDecision::Deny).await;
+    assert!(matches!(joined(h).await, Err(GuardError::Denied)));
+    assert_eq!(g.approval_state(), ApprovalState::Denied);
+    assert_eq!(notified(&seen), 0);
+
+    let mut deny = allow("deny-pr-write", PolicyClass::PrWrite);
+    deny.decision = RuleDecision::Deny;
+    let g = setup("no notice policy", IN_PR, rules(vec![deny]));
+    let seen = observed(&g);
+    let result = g
+        .svc
+        .execute_guarded(g.pr_create("open PR"), write_marker(g.marker.clone()))
+        .await;
+    assert!(matches!(result, Err(GuardError::DeniedByPolicy)));
+    assert_eq!(g.approval_state(), ApprovalState::Denied);
+    assert_eq!(notified(&seen), 0);
+
+    let g = setup("no notice expiry", IN_PR, None);
+    let seen = observed(&g);
+    let h = g.spawn(g.push(SHA2), write_marker(g.marker.clone()));
+    g.pending().await;
+    g.clock.advance(DEFAULT_ACP_TTL + Duration::from_secs(1));
+    let expiry = tokio::spawn(Arc::clone(&g.svc).run_expiry_loop());
+    let result = joined(h).await;
+    expiry.abort();
+    let _ = expiry.await;
+    assert!(matches!(result, Err(GuardError::Expired)), "{result:?}");
+    assert_eq!(g.approval_state(), ApprovalState::Expired);
+    assert_eq!(notified(&seen), 0);
 }

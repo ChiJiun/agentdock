@@ -601,6 +601,67 @@ fn scripted_edit_permission_writes_file_only_when_allowed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn scripted_edit_repeat_asks_again_after_every_answer() {
+    let dir = test_dir("edit-repeat");
+    let file = dir.join("repeated.txt");
+    let mut c = start("scripted");
+    open_turn(&mut c, &format!("EDIT-REPEAT: 3 {}", file.display()));
+    let replies = [REJECT, ALLOW, CANCELLED];
+    let written = [false, true, true];
+    for (i, reply) in replies.into_iter().enumerate() {
+        let perm = format!("mock-perm-{}", i + 1);
+        let msgs = c.read_until(is_permission_request);
+        let req = msgs.last().unwrap();
+        assert_eq!(req["id"], perm.as_str());
+        let call = format!("call_{}", i + 1);
+        assert_eq!(req["params"]["toolCall"]["toolCallId"], call.as_str());
+        assert_eq!(req["params"]["toolCall"]["kind"], "edit");
+        assert_eq!(
+            req["params"]["toolCall"]["locations"][0]["path"],
+            file.display().to_string()
+        );
+        assert!(
+            !msgs.iter().any(|m| is_response_to(m, 3)),
+            "the turn ended before request {perm}"
+        );
+        assert_eq!(file.exists(), i > 0 && written[i - 1]);
+        send(&mut c, permission_reply(&perm, reply));
+    }
+    let rest = c.read_until(|v| is_response_to(v, 3));
+    assert!(!rest.iter().any(is_permission_request), "a fourth request");
+    let done: Vec<&str> = rest
+        .iter()
+        .filter_map(|m| update_kind(m, "tool_call_update"))
+        .map(|u| u["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(done, ["failed"], "the third call, after a cancelled answer");
+    assert!(chunk_texts(&rest).contains(&"repeat done"));
+    assert_eq!(stop_reason(rest.last().unwrap()), "end_turn");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "edited-by-mock");
+    drop(c);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scripted_edit_repeat_stops_on_cancel() {
+    let dir = test_dir("edit-repeat-cancel");
+    let file = dir.join("never-written.txt");
+    let mut c = start("scripted");
+    open_turn(&mut c, &format!("EDIT-REPEAT: 50 {}", file.display()));
+    c.read_until(is_permission_request);
+    send(&mut c, permission_reply("mock-perm-1", REJECT));
+    let msgs = c.read_until(is_permission_request);
+    assert_eq!(msgs.last().unwrap()["id"], "mock-perm-2");
+    send(&mut c, cancel());
+    let rest = c.read_until(|v| is_response_to(v, 3));
+    assert!(!rest.iter().any(is_permission_request));
+    assert_eq!(stop_reason(rest.last().unwrap()), "cancelled");
+    assert!(!file.exists());
+    drop(c);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Start `scripted` with `EDIT-PATH` + `ON-CANCEL: <mode>`, answer the permission as
 /// cancelled and check the turn is NOT ended; leaves the mock waiting for `session/cancel`.
 fn on_cancel_setup(mode: &str, dir: &Path) -> Conn {

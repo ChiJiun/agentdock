@@ -14,6 +14,7 @@ const PERM_2: &str = "mock-perm-2";
 /// Written by the `scripted` edit flow so tests can prove an edit did (not) happen.
 const EDIT_MARKER: &str = "edited-by-mock";
 const FAKE_TOKEN_ZEROS: usize = 36;
+const MAX_EDIT_REPEAT: u32 = 50;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scenario {
@@ -1105,6 +1106,8 @@ fn scripted_turn(ctx: &Ctx, id: &Value, text: &str) {
         scripted_edit(ctx, id, path, on_cancel, mark);
     } else if let Some(title) = directive(text, "ASK-QUESTION") {
         ask_question(ctx, id, title, on_cancel, mark);
+    } else if let Some(value) = directive(text, "EDIT-REPEAT") {
+        edit_repeat(ctx, id, value);
     } else if let Some(path) = directive(text, "EDIT-UNASKED") {
         // P3-10b: an edit the agent reports without asking for permission (nothing is written).
         send(&wire::tool_call_edit("call_1", "Edit file", path));
@@ -1159,6 +1162,55 @@ fn scripted_edit(
     finish_single_permission(id, answer, || {
         std::fs::write(path, EDIT_MARKER).map_err(|e| e.to_string())
     });
+}
+
+/// `<n> <path>` of `EDIT-REPEAT`: `n` is clamped to 1..=50; the path is the rest of the line.
+fn repeat_args(value: &str) -> Option<(u32, &str)> {
+    let (n, path) = value.split_once(char::is_whitespace)?;
+    let path = path.trim();
+    if path.is_empty() {
+        return None;
+    }
+    Some((n.parse::<u32>().ok()?.clamp(1, MAX_EDIT_REPEAT), path))
+}
+
+/// `EDIT-REPEAT: <n> <path>`: up to `n` edit permission requests `mock-perm-<i>` for tool calls
+/// `call_<i>`, one at a time; any answer is followed at once by the next request (an allowed one
+/// writes the file first, as `EDIT-PATH`). After the last answer: text `repeat done`, `end_turn`.
+/// `session/cancel` while a request is open → `cancelled`.
+fn edit_repeat(ctx: &Ctx, id: &Value, value: &str) {
+    let Some((n, path)) = repeat_args(value) else {
+        end_turn(id);
+        return;
+    };
+    for i in 1..=n {
+        let (call, perm) = (format!("call_{i}"), format!("mock-perm-{i}"));
+        send(&wire::tool_call(
+            &call,
+            "Edit file",
+            &format!("edit {path}"),
+        ));
+        send(&wire::request_permission_edit(
+            &perm,
+            &call,
+            "Edit file",
+            path,
+        ));
+        let answer = wait_answers(ctx, &[perm.as_str()]).and_then(|a| a.into_iter().next());
+        let Some(answer) = answer else {
+            cancelled(id);
+            return;
+        };
+        let allowed = answer == Answer::Selected("allow-once".to_owned());
+        let status = if allowed && std::fs::write(path, EDIT_MARKER).is_ok() {
+            "completed"
+        } else {
+            "failed"
+        };
+        send(&wire::tool_call_done(&call, status));
+    }
+    send(&wire::text_chunk("repeat done"));
+    end_turn(id);
 }
 
 /// `REVIEWER-READ-PATH: <path>`: a permission request of kind `read` (class `read_only`, which a
@@ -1261,6 +1313,22 @@ mod tests {
             "error -32603 file operation failed"
         );
         assert_eq!(fs_answer_label(&json!({"result": {}}), true), "ok");
+    }
+
+    #[test]
+    fn repeat_args_clamp_the_count_and_keep_the_path() {
+        assert_eq!(
+            repeat_args("3 a dir/b file.txt"),
+            Some((3, "a dir/b file.txt"))
+        );
+        assert_eq!(repeat_args("1 p"), Some((1, "p")));
+        assert_eq!(repeat_args("50 p"), Some((50, "p")));
+        assert_eq!(repeat_args("51 p"), Some((50, "p")));
+        assert_eq!(repeat_args("0 p"), Some((1, "p")));
+        assert_eq!(repeat_args("x p"), None);
+        assert_eq!(repeat_args("-1 p"), None);
+        assert_eq!(repeat_args("3"), None);
+        assert_eq!(repeat_args("3  "), None);
     }
 
     #[test]

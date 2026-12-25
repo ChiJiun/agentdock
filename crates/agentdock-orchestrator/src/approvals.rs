@@ -29,7 +29,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use agentdock_acp::{
@@ -54,6 +54,7 @@ use agentdock_core::{
     Sha256Hex, TaskId, TaskState, TaskTrigger, Timestamp, TurnId,
 };
 use agentdock_policy::classify::AutoExclusions;
+use agentdock_policy::denial::{self, DenialCount, Resolution};
 use agentdock_policy::rules::exclude_from_auto;
 use agentdock_policy::tier::{tighten, PolicyTier};
 use agentdock_policy::{
@@ -661,6 +662,22 @@ pub(crate) fn card_fingerprint(
     }
 }
 
+/// Told about every refusal of an ACP permission request (denied, expired, or the `cancelled`
+/// answer with a refusal marker), after its commit and after the agent was answered. Never for
+/// a host-policy approval, an approval or a plain cancel.
+pub trait RefusalObserver: Send + Sync {
+    /// Called while the approvals lock is held: schedule work only, never block or wait.
+    fn on_refusal(&self, task: &TaskId, session: &SessionId);
+}
+
+/// What one committed resolution leaves to do after the commit.
+struct Resolved {
+    /// The answer for the agent (ACP) or `None` (host policy).
+    answer: Option<PermissionDecision>,
+    /// Set when the row written for an ACP request is a refusal, whatever was asked for.
+    refused: Option<(TaskId, SessionId)>,
+}
+
 /// The live part of a pending ACP approval (never restored after a restart).
 struct Live {
     conn: Weak<AcpConnection>,
@@ -696,6 +713,7 @@ pub struct ApprovalService {
     /// Serializes [`ApprovalService::save_policy_settings`] (P4-7 PR 4): two saves never write
     /// `policy.json` at the same time, so the second one sees the first one's digest.
     policy_save: Arc<tokio::sync::Mutex<()>>,
+    refusal_observer: OnceLock<Arc<dyn RefusalObserver>>,
     #[cfg(test)]
     save_probe: Arc<SaveProbe>,
 }
@@ -1073,6 +1091,37 @@ fn read_records(tx: &Tx<'_>, filter: &str, arg: &str) -> Result<Vec<Record>, App
     Ok(out.into_iter().map(|(_, r)| r).collect())
 }
 
+/// How each ACP permission request of `session` counts toward its denial limit, in request
+/// order (P4-5b).
+pub(crate) fn session_resolutions(
+    tx: &Tx<'_>,
+    session: &SessionId,
+) -> Result<Vec<Resolution>, ApprovalError> {
+    let bad = || ApprovalError::Rejected("approvals projection does not decode".into());
+    let json: String = tx
+        .sql()
+        .query_row(
+            "SELECT json_group_array(json_array(requested_seq, state, refusal)) FROM approvals \
+             WHERE source = 'acp_permission' AND session_id = ?1",
+            [session.as_str()],
+            |row| row.get(0),
+        )
+        .map_err(|e| store_error(e.into()))?;
+    let mut rows: Vec<(i64, String, Option<String>)> =
+        serde_json::from_str(&json).map_err(|_| bad())?;
+    rows.sort_by_key(|(seq, _, _)| *seq);
+    rows.into_iter()
+        .map(|(_, state, refusal)| {
+            let state = wire::<ApprovalState>(&state).ok_or_else(bad)?;
+            let refusal = match refusal {
+                Some(r) => Some(wire::<Refusal>(&r).ok_or_else(bad)?),
+                None => None,
+            };
+            Ok(Resolution::from_projection(state, refusal))
+        })
+        .collect()
+}
+
 /// `recorded` operations of the task with the state of their approval.
 fn recorded_operations(
     tx: &Tx<'_>,
@@ -1273,7 +1322,7 @@ fn first_option(rec: &Record, kinds: &[AcpPermissionOptionKind]) -> Option<Strin
 }
 
 /// One resolution row of the §5 step 4 table (approved / denied / expired by `actor`) for
-/// `rec`, inside `tx`. Returns the answer for the agent (ACP) or `None` (host policy).
+/// `rec`, inside `tx`.
 fn resolve_in_tx(
     tx: &mut Tx<'_>,
     store: &Store,
@@ -1281,7 +1330,7 @@ fn resolve_in_tx(
     outcome: Outcome,
     actor: ActorKind,
     rule_id: Option<&str>,
-) -> Result<Option<PermissionDecision>, ApprovalError> {
+) -> Result<Resolved, ApprovalError> {
     if rec.state != ApprovalState::Pending {
         return Err(ApprovalError::NotPending);
     }
@@ -1373,7 +1422,12 @@ fn resolve_in_tx(
             if let Some(rs) = blocking {
                 w.append(tx, None, actor, task_back(rec, rs), &none)?;
             }
-            Ok(Some(answer))
+            let refused = matches!(state, ResolvedState::Denied | ResolvedState::Expired)
+                || refusal.is_some();
+            Ok(Resolved {
+                answer: Some(answer),
+                refused: refused.then(|| (rec.task.clone(), session.clone())),
+            })
         }
         ApprovalSource::HostPolicy => {
             let w = Writer {
@@ -1419,7 +1473,10 @@ fn resolve_in_tx(
             if let Some(rs) = blocking {
                 w.append(tx, None, actor, task_back(rec, rs), &none)?;
             }
-            Ok(None)
+            Ok(Resolved {
+                answer: None,
+                refused: None,
+            })
         }
     }
 }
@@ -1738,9 +1795,35 @@ impl ApprovalService {
             cancelled_turns: Mutex::new(HashMap::new()),
             in_flight: crate::guarded::Registry::default(),
             policy_save: Arc::new(tokio::sync::Mutex::new(())),
+            refusal_observer: OnceLock::new(),
             #[cfg(test)]
             save_probe: Arc::default(),
         }
+    }
+
+    /// Sets the one observer of ACP refusals; a second call changes nothing.
+    pub fn set_refusal_observer(&self, observer: Arc<dyn RefusalObserver>) {
+        if self.refusal_observer.set(observer).is_err() {
+            tracing::warn!("a refusal observer is already set; the new one is ignored");
+        }
+    }
+
+    fn notify_refusal(&self, refused: Option<(TaskId, SessionId)>) {
+        if let (Some((task, session)), Some(observer)) = (refused, self.refusal_observer.get()) {
+            observer.on_refusal(&task, &session);
+        }
+    }
+
+    /// The denial count of `session` from the projection (P4-5b).
+    pub async fn denial_count(&self, session: &SessionId) -> Result<DenialCount, ApprovalError> {
+        let store = Arc::clone(&self.store);
+        let session = session.clone();
+        blocking(move || {
+            run_tx(&store, |tx| {
+                session_resolutions(tx, &session).map(denial::count)
+            })
+        })
+        .await?
     }
 
     /// The redactor of titles and option names (the app's, with its known secrets and home
@@ -2028,7 +2111,7 @@ impl ApprovalService {
     ) -> Result<(), ApprovalError> {
         let store = Arc::clone(&self.store);
         let approval = id.clone();
-        let answer = blocking(move || {
+        let resolved = blocking(move || {
             run_tx(&store, |tx| {
                 let rec = read_record(tx, &approval)?.ok_or(ApprovalError::NotFound)?;
                 resolve_in_tx(tx, &store, &rec, outcome, actor, rule.as_deref())
@@ -2037,9 +2120,10 @@ impl ApprovalService {
         .await??;
         // Committed: the card is gone whether or not there is an agent to answer.
         self.forget_card(id);
-        if let Some(decision) = answer {
+        if let Some(decision) = resolved.answer {
             self.answer(id, decision);
         }
+        self.notify_refusal(resolved.refused);
         Ok(())
     }
 
@@ -2069,7 +2153,7 @@ impl ApprovalService {
         let card = lock(&self.shown).get(approval_id).cloned();
         let revealed = lock(&self.revealed).contains(approval_id);
         let redactor = Arc::clone(&self.redactor);
-        let answer = blocking(move || {
+        let resolved = blocking(move || {
             run_tx(&store, |tx| {
                 let rec = read_live_record(tx, &approval, &task, now)?;
                 let card = match rec.source {
@@ -2085,9 +2169,10 @@ impl ApprovalService {
         .await??;
         // Committed: the card is gone whether or not there is an agent to answer.
         self.forget_card(approval_id);
-        if let Some(decision) = answer {
+        if let Some(decision) = resolved.answer {
             self.answer(approval_id, decision);
         }
+        self.notify_refusal(resolved.refused);
         Ok(())
     }
 
