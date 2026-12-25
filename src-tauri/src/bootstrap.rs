@@ -11,6 +11,7 @@ use std::sync::Arc;
 use agentdock_core::redact::Redactor;
 use agentdock_core::time::Timestamp;
 use agentdock_core::AuthorityId;
+use agentdock_orchestrator::project_tier::ProjectTierService;
 use agentdock_orchestrator::projects::ProjectService;
 use agentdock_orchestrator::publish_pr::sweep_body_files;
 use agentdock_orchestrator::{
@@ -125,14 +126,17 @@ fn start(input: BootstrapInput<'_>) -> Result<Ready, StartupStatus> {
         DEFAULT_ACP_TTL,
     )
     .with_redactor(Arc::clone(&redactor));
+    let (artifacts, trust, approvals) = (Arc::new(artifacts), Arc::new(trust), Arc::new(approvals));
+    let project_tiers = ProjectTierService::new(Arc::clone(&store), Arc::clone(&trust))
+        .with_redactor(Arc::clone(&redactor));
     // Git is looked for on each registration, in the PATH AgentDock started with.
     let project_registry = ProjectService::new(
         Arc::clone(&store),
         Arc::clone(&redactor),
         data_dir.clone(),
         host_path_dirs(input.host_env),
+        Arc::new(project_tiers),
     );
-    let (artifacts, trust, approvals) = (Arc::new(artifacts), Arc::new(trust), Arc::new(approvals));
     // Reads nothing and writes no event at construction; `crate::run` starts the scheduler.
     let projects = Arc::new(ProjectServicesCache::default());
     let tasks = TaskService::new(

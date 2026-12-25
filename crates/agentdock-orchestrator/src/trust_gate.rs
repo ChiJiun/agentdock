@@ -199,6 +199,28 @@ impl TrustGate {
         }
     }
 
+    /// Whether the main checkout alone is what the user confirmed, for the tier declaration
+    /// (P2-10b): the record exists, has the current rules version, and its main-checkout entries
+    /// equal a scan of the main checkout without problems. The record's worktree entries are
+    /// ignored: a launch confirms the main checkout together with a worktree, so
+    /// [`TrustGate::status`] without that worktree would never be `Trusted`.
+    pub fn main_checkout_trusted(&self, project_root: &Path) -> Result<bool, TrustError> {
+        let _guard = self.guard();
+        let file = self.read_file()?;
+        let scanned = self.scan(project_root, None)?;
+        let record = file
+            .records
+            .into_iter()
+            .find(|r| same_root(&r.project_root, &scanned.project_root))
+            .map(|mut r| {
+                r.detected
+                    .retain(|(root, _, _)| *root == ScanRoot::MainCheckout);
+                r
+            });
+        let status = evaluate(record.as_ref(), scanned.detected, &scanned.rules_version);
+        Ok(status == TrustStatus::Trusted)
+    }
+
     /// The workspace-relative paths of the effective rules, for `ClientFsService` (P4-6b): an
     /// ACP fs write never changes them. An unreadable user rules file is `Err` (the launch is
     /// refused, as in [`TrustGate::check_before_launch`]).
@@ -596,6 +618,42 @@ mod tests {
             f.gate.revoke(f.main.path()),
             Err(TrustError::Store(_))
         ));
+    }
+
+    /// P2-10 review round 4 B2: only the main checkout counts, whatever the launch confirmed for
+    /// the worktree, and everything `evaluate` refuses is untrusted here too.
+    #[test]
+    fn main_checkout_trusted_ignores_worktree_entries() {
+        let f = fixture();
+        let trusted = || f.gate.main_checkout_trusted(f.main.path());
+        assert!(!trusted().unwrap(), "no record");
+        let wt = Temp::new("wt");
+        wt.write(".mcp.json", "{}");
+        confirm_now(&f, Some(wt.path()));
+        assert!(trusted().unwrap());
+        assert_eq!(
+            needs(f.gate.status(f.main.path(), None).unwrap()).0,
+            NeedReason::ConfigChanged
+        );
+        wt.write(".mcp.json", r#"{"mcpServers":{}}"#);
+        assert!(trusted().unwrap(), "a worktree change does not matter");
+
+        f.main
+            .write(".claude/settings.json", r#"{"hooks":{"a":1}}"#);
+        assert!(!trusted().unwrap(), "the main checkout changed");
+        confirm_now(&f, Some(wt.path()));
+        assert!(trusted().unwrap());
+        f.main.write(".mcp.json", "{ not json");
+        assert!(!trusted().unwrap(), "unfingerprintable");
+        std::fs::remove_file(f.main.path().join(".mcp.json")).unwrap();
+        assert!(trusted().unwrap());
+        f.data.write(
+            "trust-rules.json",
+            r#"{"version":1,"rules":[{"id":"user.x","agent":"a","path":"x.json","kind":"file","effects":[],"source":"s"}]}"#,
+        );
+        assert!(!trusted().unwrap(), "other rules");
+        f.data.write("workspace-trust.json", "{");
+        assert!(matches!(trusted(), Err(TrustError::Store(_))));
     }
 
     #[test]

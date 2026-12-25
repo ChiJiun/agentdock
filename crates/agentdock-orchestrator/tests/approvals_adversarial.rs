@@ -2744,6 +2744,44 @@ async fn tier_read_error_is_tier4() {
     finish_command_session(h, rt).await;
 }
 
+/// P2-10 §11: the user raises the tier after `prepare` read tier 2 and before the policy's
+/// approval is recorded. The approval is not recorded and the request waits for the user.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tier_raised_between_decide_and_record_asks_user() {
+    let (h, rt) = command_session("tier raised meanwhile").await;
+    register_project(&h.env.store, &h.env.project, Some(PolicyTier::Tier2));
+    auto_approved_turn(&h, &rt).await;
+    let (store, project) = (Arc::clone(&h.env.store), h.env.project.clone());
+    h.svc
+        .set_before_policy_approval_for_tests(Arc::new(move || {
+            change_tier(&store, &project, PolicyTier::Tier2, PolicyTier::Tier4);
+        }));
+    user_answered_turn(&h, &rt).await;
+    assert_eq!(tier_of(&h), PolicyTier::Tier4);
+    // The tier changed after this request was recorded, so the first read cannot have seen it.
+    let evs = h.env.events();
+    let raised = of_type(&evs, "project.policy_tier_changed");
+    assert_eq!(raised.len(), 1);
+    let requested = of_type(&evs, "approval.requested");
+    assert!(requested.last().unwrap().seq < raised[0].seq);
+    assert!(raised[0].seq < resolutions(&h).last().unwrap().seq);
+    finish_command_session(h, rt).await;
+}
+
+/// The same with a tier that becomes unreadable: tier 4 applies in the transaction too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tier_unreadable_at_record_asks_user() {
+    let (h, rt) = command_session("tier unreadable meanwhile").await;
+    register_project(&h.env.store, &h.env.project, Some(PolicyTier::Tier2));
+    let db = h.env.dir.path().join("app data").join("事件 store.db");
+    let project = h.env.project.clone();
+    h.svc
+        .set_before_policy_approval_for_tests(Arc::new(move || corrupt_tier(&db, &project)));
+    user_answered_turn(&h, &rt).await;
+    assert!(h.env.store.policy_tier_for_task(&h.env.task).is_err());
+    finish_command_session(h, rt).await;
+}
+
 /// Gives the service a `toolCall` (and, when set, offered options) the test changes between
 /// turns (the mock asks the same thing every turn).
 struct Switch {

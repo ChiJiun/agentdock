@@ -8,7 +8,7 @@ use agentdock_core::{ProjectId, TaskId, Timestamp};
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension};
 
-use crate::{Result, Store};
+use crate::{Result, Store, Tx};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectRow {
@@ -67,6 +67,46 @@ fn read_project(conn: &Connection, id: &ProjectId) -> Result<Option<ProjectRow>>
     Ok(stmt.query_row([id.as_str()], project_row).optional()?)
 }
 
+fn read_task_tier(conn: &Connection, task: &TaskId) -> Result<PolicyTier> {
+    let tier: Option<i64> = conn.query_row(
+        "SELECT p.policy_tier FROM tasks t LEFT JOIN projects p \
+         ON p.project_id = t.project_id WHERE t.task_id = ?1",
+        [task.as_str()],
+        |r| r.get(0),
+    )?;
+    Ok(tier_column(0, tier)?)
+}
+
+fn read_last_removed_tier(conn: &Connection, local_path: &str) -> Result<Option<PolicyTier>> {
+    let tier: Option<Option<i64>> = conn
+        .query_row(
+            "SELECT policy_tier FROM projects WHERE local_path = ?1 \
+             AND removed_at IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+            [local_path],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(tier.map(|t| tier_column(0, t)).transpose()?)
+}
+
+/// The same reads inside a write transaction: the value cannot change before the append.
+impl Tx<'_> {
+    /// [`Store::project`] as seen by this transaction.
+    pub fn project(&self, id: &ProjectId) -> Result<Option<ProjectRow>> {
+        read_project(self.sql(), id)
+    }
+
+    /// [`Store::policy_tier_for_task`] as seen by this transaction.
+    pub fn policy_tier_for_task(&self, task: &TaskId) -> Result<PolicyTier> {
+        read_task_tier(self.sql(), task)
+    }
+
+    /// [`Store::last_removed_tier`] as seen by this transaction.
+    pub fn last_removed_tier(&self, local_path: &str) -> Result<Option<PolicyTier>> {
+        read_last_removed_tier(self.sql(), local_path)
+    }
+}
+
 impl Store {
     /// Live projects (`removed_at IS NULL`), ordered by name.
     pub fn projects(&self) -> Result<Vec<ProjectRow>> {
@@ -87,14 +127,7 @@ impl Store {
     /// The tier of the task's project: `Tier2` when the project has no row or no recorded tier.
     /// An unknown task is an error (`QueryReturnedNoRows`), never a default.
     pub fn policy_tier_for_task(&self, task: &TaskId) -> Result<PolicyTier> {
-        let guard = self.lock();
-        let tier: Option<i64> = guard.conn.query_row(
-            "SELECT p.policy_tier FROM tasks t LEFT JOIN projects p \
-             ON p.project_id = t.project_id WHERE t.task_id = ?1",
-            [task.as_str()],
-            |r| r.get(0),
-        )?;
-        Ok(tier_column(0, tier)?)
+        read_task_tier(&self.lock().conn, task)
     }
 
     /// The tier of the most recently removed project with exactly this `local_path` (NULL →
@@ -108,16 +141,6 @@ impl Store {
     /// the latest `rowid` (rows are inserted in `seq` order, also by `rebuild_projections`) is
     /// the latest removal.
     pub fn last_removed_tier(&self, local_path: &str) -> Result<Option<PolicyTier>> {
-        let guard = self.lock();
-        let tier: Option<Option<i64>> = guard
-            .conn
-            .query_row(
-                "SELECT policy_tier FROM projects WHERE local_path = ?1 \
-                 AND removed_at IS NOT NULL ORDER BY rowid DESC LIMIT 1",
-                [local_path],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(tier.map(|t| tier_column(0, t)).transpose()?)
+        read_last_removed_tier(&self.lock().conn, local_path)
     }
 }

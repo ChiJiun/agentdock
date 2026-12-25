@@ -2,6 +2,9 @@
 //! forgets it again, only through `project.registered` / `project.removed` events (actor `user`).
 //! Nothing on disk is created, changed or deleted.
 //!
+//! A registration records the policy tier the user confirmed ([`RegisterProject::tier`]). Without
+//! one, a path whose removed project had a tier above the default keeps that tier (P2-10b).
+//!
 //! The folder is canonicalized as P5-2 does (`WorktreeManager::top_level`): the typed path and
 //! `git rev-parse --show-toplevel` are both resolved with `dunce::canonicalize` (through
 //! [`WorkspaceScope::new`]) and must be the same path, so `c:\Repo\`, `C:\repo` and an 8.3 name
@@ -10,7 +13,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use agentdock_core::payload::project::{recordable_remote, EmptyPayload, ProjectRegisteredPayload};
+use agentdock_core::payload::project::{
+    recordable_remote, EmptyPayload, PolicyTier, ProjectRegisteredPayload,
+};
 use agentdock_core::redact::{Redactor, REDACTION_POLICY_VERSION};
 use agentdock_core::{
     Actor, ActorKind, EventBody, EventEnvelope, ProjectId, Redaction, TaskState, Timestamp,
@@ -19,6 +24,10 @@ use agentdock_integrations::git::{Git, GitError, TIMEOUT_DEFAULT};
 use agentdock_policy::path_scope::lexical::{lexical_check, LexicalResult};
 use agentdock_policy::path_scope::{PathIntent, ScopeDecision, ScopedPath, WorkspaceScope};
 use agentdock_store::{NewEvent, ProjectRow, Store, Tx};
+
+use crate::project_tier::{
+    check_lowering, registration_floor, ConfirmedTier, ProjectTierService, RecordedBasis, TierError,
+};
 
 /// The empty hooks directory the P5-1 wrapper points `core.hooksPath` at (as the desktop
 /// commands use), under the app data directory.
@@ -32,6 +41,8 @@ const MAX_BRANCH_CHARS: usize = 256;
 pub struct RegisterProject {
     pub path: String,
     pub name: Option<String>,
+    /// The tier the user chose after [`ProjectTierService::preview`] of the same folder.
+    pub tier: Option<ConfirmedTier>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -62,6 +73,38 @@ pub struct ProjectService {
     data_dir: PathBuf,
     /// Where git is looked for on each registration (P5-1 discovery, no git path setting yet).
     path_dirs: Vec<PathBuf>,
+    tiers: Arc<ProjectTierService>,
+}
+
+/// A folder as typed, resolved to what a registration records.
+pub(crate) struct Folder {
+    pub(crate) path: PathBuf,
+    scoped: ScopedPath,
+    /// `path` as text.
+    pub(crate) local_path: String,
+}
+
+/// Blocking file I/O; reads no Git data.
+pub(crate) fn resolve_folder(input: &str) -> Result<Folder, ProjectError> {
+    let typed = input.trim();
+    if typed.is_empty() || typed.len() > MAX_PATH_BYTES {
+        return Err(ProjectError::NotFound);
+    }
+    // Safety boundary: `canonicalize` opens a UNC or device path (SMB with NTLM credentials,
+    // named pipes) before any later check could refuse it.
+    if matches!(lexical_check(typed, cfg!(windows)), LexicalResult::Deny(_)) {
+        return Err(ProjectError::NotFound);
+    }
+    let (path, scoped) = canonical_dir(typed).ok_or(ProjectError::NotFound)?;
+    let local_path = path.to_str().ok_or(ProjectError::NotFound)?.to_owned();
+    if local_path.len() > MAX_PATH_BYTES {
+        return Err(ProjectError::NotFound);
+    }
+    Ok(Folder {
+        path,
+        scoped,
+        local_path,
+    })
 }
 
 impl ProjectService {
@@ -71,30 +114,24 @@ impl ProjectService {
         redactor: Arc<Redactor>,
         data_dir: PathBuf,
         path_dirs: Vec<PathBuf>,
+        tiers: Arc<ProjectTierService>,
     ) -> Self {
         Self {
             store,
             redactor,
             data_dir,
             path_dirs,
+            tiers,
         }
     }
 
-    pub async fn register(&self, req: RegisterProject) -> Result<ProjectId, ProjectError> {
-        let typed = req.path.trim();
-        if typed.is_empty() || typed.len() > MAX_PATH_BYTES {
-            return Err(ProjectError::NotFound);
-        }
-        // Safety boundary: `canonicalize` opens a UNC or device path (SMB with NTLM credentials,
-        // named pipes) before any later check could refuse it.
-        if matches!(lexical_check(typed, cfg!(windows)), LexicalResult::Deny(_)) {
-            return Err(ProjectError::NotFound);
-        }
-        let (folder, scoped) = canonical_dir(typed).ok_or(ProjectError::NotFound)?;
-        let local_path = folder.to_str().ok_or(ProjectError::NotFound)?.to_owned();
-        if local_path.len() > MAX_PATH_BYTES {
-            return Err(ProjectError::NotFound);
-        }
+    /// Without `req.tier` only [`TierError::Project`] and [`TierError::Store`] can occur.
+    pub async fn register(&self, req: RegisterProject) -> Result<ProjectId, TierError> {
+        let Folder {
+            path: folder,
+            scoped,
+            local_path,
+        } = resolve_folder(&req.path)?;
         let name = match req.name.as_deref().map(str::trim) {
             Some(given) => given.to_owned(),
             None => folder
@@ -107,12 +144,12 @@ impl ProjectService {
         if !(1..=MAX_NAME_CHARS).contains(&name.value.chars().count())
             || name.value.chars().any(hidden_char)
         {
-            return Err(ProjectError::BadName);
+            return Err(ProjectError::BadName.into());
         }
         let data_dir = canonical_dir(&self.data_dir.to_string_lossy())
             .map_or_else(|| self.data_dir.clone(), |(p, _)| p);
         if folder.starts_with(&data_dir) {
-            return Err(ProjectError::NestedPath);
+            return Err(ProjectError::NestedPath.into());
         }
 
         let git = Git::discover(
@@ -121,7 +158,8 @@ impl ProjectService {
             self.data_dir.join(HOOKS_DIR),
             Arc::clone(&self.redactor),
         )
-        .await?;
+        .await
+        .map_err(ProjectError::Git)?;
         let top = git
             .run(&scoped, &["rev-parse", "--show-toplevel"], TIMEOUT_DEFAULT)
             .await
@@ -132,12 +170,12 @@ impl ProjectService {
             .and_then(|s| canonical_dir(s.trim_end_matches(['\r', '\n'])))
             .map(|(p, _)| p);
         if top.as_deref() != Some(folder.as_path()) {
-            return Err(ProjectError::NotRepoRoot);
+            return Err(ProjectError::NotRepoRoot.into());
         }
         // A gitfile `.git` is a linked worktree or a submodule (the P5-1 wrapper accepts both
         // shapes): part of another repository, not a project of its own.
         if !std::fs::symlink_metadata(folder.join(".git")).is_ok_and(|m| m.is_dir()) {
-            return Err(ProjectError::NotRepoRoot);
+            return Err(ProjectError::NotRepoRoot.into());
         }
         let remote = self
             .remote_origin(&git, &scoped)
@@ -152,29 +190,39 @@ impl ProjectService {
         });
         let payload = ProjectRegisteredPayload {
             name: name.value,
-            local_path,
+            local_path: local_path.clone(),
             remote_origin,
             environment_id: "local".to_owned(),
             default_branch,
             policy_tier: None,
             tier_basis: None,
         };
-        let applied_rules = rules.iter().map(|r| r.as_str().to_owned()).collect();
+        let applied_rules: Vec<String> = rules.iter().map(|r| r.as_str().to_owned()).collect();
+        let mut basis = match &req.tier {
+            Some(choice) => Some(self.tiers.confirmed_preview(&local_path, choice).await?),
+            None => None,
+        };
         let id = ProjectId::generate();
-        let store = Arc::clone(&self.store);
-        let project = id.clone();
-        blocking(move || -> Result<(), ProjectError> {
-            store.transact(|tx| {
-                if let Err(e) = check_free(tx, &folder) {
-                    return Ok(Err(e));
-                }
-                let body = EventBody::ProjectRegistered(payload);
-                append(&store, tx, &project, &body, applied_rules)?;
-                Ok(Ok(()))
-            })?
-        })
-        .await??;
-        Ok(id)
+        loop {
+            let store = Arc::clone(&self.store);
+            let (project, folder, choice) = (id.clone(), folder.clone(), req.tier.clone());
+            let (payload, rules, known) = (payload.clone(), applied_rules.clone(), basis.clone());
+            let registered = blocking(move || {
+                store.transact(|tx| {
+                    let choice = choice.as_ref();
+                    let out = register_in_tx(
+                        tx, &store, &project, &folder, payload, rules, choice, known,
+                    );
+                    Ok(out)
+                })?
+            })
+            .await??;
+            match registered {
+                Registered::Done => return Ok(id),
+                // At most once: the next round has a basis.
+                Registered::NeedsBasis => basis = Some(self.tiers.fresh_basis(&local_path).await?),
+            }
+        }
     }
 
     /// Live projects, ordered by name.
@@ -287,6 +335,49 @@ fn canonical_dir(input: &str) -> Option<(PathBuf, ScopedPath)> {
     }
 }
 
+enum Registered {
+    Done,
+    /// Nothing was written: the path keeps the tier of the project removed from it, and
+    /// `project.registered` records a tier only together with a basis.
+    NeedsBasis,
+}
+
+/// Every refusal is returned before anything is appended.
+#[allow(clippy::too_many_arguments)]
+fn register_in_tx(
+    tx: &mut Tx<'_>,
+    store: &Store,
+    project: &ProjectId,
+    folder: &Path,
+    mut payload: ProjectRegisteredPayload,
+    mut applied_rules: Vec<String>,
+    choice: Option<&ConfirmedTier>,
+    basis: Option<RecordedBasis>,
+) -> Result<Registered, TierError> {
+    check_free(tx, folder)?;
+    let floor = registration_floor(tx.last_removed_tier(&payload.local_path)?);
+    let tier = match choice {
+        Some(choice) => {
+            check_lowering(floor, choice)?;
+            Some(choice.tier)
+        }
+        None => (floor > PolicyTier::default()).then_some(floor),
+    };
+    if let Some(tier) = tier {
+        let Some(recorded) = basis else {
+            return Ok(Registered::NeedsBasis);
+        };
+        payload.policy_tier = Some(tier);
+        payload.tier_basis = Some(recorded.basis);
+        applied_rules.extend(recorded.applied_rules);
+        applied_rules.sort();
+        applied_rules.dedup();
+    }
+    let body = EventBody::ProjectRegistered(payload);
+    append(store, tx, project, &body, applied_rules)?;
+    Ok(Registered::Done)
+}
+
 /// Inside the write transaction: no live project is this folder, inside it or above it.
 fn check_free(tx: &Tx<'_>, folder: &Path) -> Result<(), ProjectError> {
     let mut stmt = tx
@@ -309,7 +400,8 @@ fn check_free(tx: &Tx<'_>, folder: &Path) -> Result<(), ProjectError> {
     Ok(())
 }
 
-fn append(
+/// One event of the user about `project`.
+pub(crate) fn append(
     store: &Store,
     tx: &mut Tx<'_>,
     project: &ProjectId,
@@ -338,7 +430,7 @@ fn append(
     Ok(())
 }
 
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, ProjectError> {
     tokio::task::spawn_blocking(f).await.map_err(|e| {

@@ -15,7 +15,9 @@ use agentdock_core::{
     ActorKind, AuthorityId, EventBody, ProjectId, TaskId, TaskState, TaskTrigger,
 };
 use agentdock_integrations::git::GitError;
+use agentdock_orchestrator::project_tier::{ProjectTierService, TierError};
 use agentdock_orchestrator::projects::{ProjectError, ProjectService, RegisterProject};
+use agentdock_orchestrator::TrustGate;
 use agentdock_policy::path_scope::lexical::{lexical_check, LexicalResult};
 use agentdock_store::{OpenOptions, ProjectRow, Store};
 use common::{all_events, append_to, assert_replays, task_change, TempDir};
@@ -112,7 +114,18 @@ fn fx(tag: &str) -> Fx {
         .unwrap(),
     );
     let redactor = Arc::new(Redactor::new(&[], &[]));
-    let service = ProjectService::new(Arc::clone(&store), redactor, app_data.clone(), path_dirs());
+    let trust = TrustGate::new(
+        app_data.join("workspace-trust.json"),
+        app_data.join("trust-rules.json"),
+    );
+    let tiers = ProjectTierService::new(Arc::clone(&store), Arc::new(trust));
+    let service = ProjectService::new(
+        Arc::clone(&store),
+        redactor,
+        app_data.clone(),
+        path_dirs(),
+        Arc::new(tiers),
+    );
     Fx {
         service,
         store,
@@ -128,8 +141,13 @@ impl Fx {
             .register(RegisterProject {
                 path: path.to_string(),
                 name: name.map(str::to_string),
+                tier: None,
             })
             .await
+            .map_err(|e| match e {
+                TierError::Project(e) => e,
+                other => panic!("no tier was chosen: {other:?}"),
+            })
     }
 
     fn row(&self, id: &ProjectId) -> ProjectRow {
