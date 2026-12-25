@@ -918,6 +918,14 @@ impl Fx {
         std::fs::write(self.app_data.join("checks.json"), file.to_string()).unwrap();
     }
 
+    /// Overwrites the projected state through a second connection.
+    fn write_task_state(&self, task: &TaskId, state: &str) {
+        let conn = rusqlite::Connection::open(self.app_data.join("store.db")).unwrap();
+        conn.busy_timeout(Duration::from_secs(10)).unwrap();
+        let sql = "UPDATE tasks SET state = ?1 WHERE task_id = ?2";
+        assert_eq!(conn.execute(sql, [state, task.as_str()]).unwrap(), 1);
+    }
+
     async fn finish(self, task: &TaskId) {
         self.svc.cancel(task).await.unwrap();
         let exe = self.exe.clone();
@@ -1321,5 +1329,178 @@ async fn task_can_be_resumed_after_a_failed_reset() {
     .await;
     assert_eq!(fx.state(&task), TaskState::Running);
     assert_eq!(fx.store.sessions_of(&task).unwrap().len(), 2);
+    fx.finish(&task).await;
+}
+
+/// One armed call of `coding_turn_between_reads`: what the hook needs to start the waiting turn.
+type BetweenReads = Arc<Mutex<Option<(TaskService, Arc<Store>, SessionId, PathBuf)>>>;
+
+/// A task with a waiting prompt whose long turn starts between the two reads of the next
+/// `coding_turn`: the hook returns when the session is `active` and nothing waits any more.
+async fn starts_between_the_reads(
+    tag: &str,
+    mut hooks: TaskTestHooks,
+) -> (Fx, TaskId, BetweenReads) {
+    let armed = BetweenReads::default();
+    let slot = armed.clone();
+    hooks.coding_turn_between_reads = Some(Arc::new(move || {
+        let taken = slot.lock().unwrap().take();
+        Box::pin(async move {
+            let Some((svc, store, session, hold)) = taken else {
+                return;
+            };
+            let state = || store.session_info(&session).unwrap().unwrap().state;
+            assert!(svc.prompt_waiting(&session), "the prompt still waits");
+            assert_eq!(state(), SessionState::Idle);
+            std::fs::write(&hold, "").unwrap();
+            let deadline = Instant::now() + LONG;
+            while state() != SessionState::Active || svc.prompt_waiting(&session) {
+                assert!(Instant::now() < deadline, "the waiting turn never started");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+    }));
+    let fx = Fx::new(tag, hooks).await;
+    let (task, hold) = fx.away_between_turns().await;
+    fx.svc
+        .prompt(&task, "SAY: three\nTICKS: 6000 100")
+        .await
+        .unwrap();
+    let session = fx.store.sessions_of(&task).unwrap()[0].id.clone();
+    *armed.lock().unwrap() = Some((fx.svc.clone(), fx.store.clone(), session, hold));
+    (fx, task, armed)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_reaches_a_turn_that_starts_between_the_reads() {
+    let (fx, task, armed) =
+        starts_between_the_reads("agy-stop-race", TaskTestHooks::default()).await;
+    fx.svc.stop_turn(&task).await.unwrap();
+    assert!(armed.lock().unwrap().is_none(), "the hook ran");
+    fx.wait("the stopped turn's end", |fx| fx.sessions_idle(&task))
+        .await;
+    let evs = all_events(&fx.store);
+    let ended = evs
+        .iter()
+        .rfind(|e| e.payload["trigger"] == "turn_ended")
+        .unwrap();
+    assert_eq!(ended.payload["stop_reason"], "cancelled");
+    assert_eq!(fx.prompts(&task).len(), 3);
+    assert_eq!(fx.state(&task), TaskState::Running);
+    fx.finish(&task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_prompt_is_refused_when_the_first_starts_between_the_reads() {
+    let (fx, task, armed) =
+        starts_between_the_reads("agy-second-race", TaskTestHooks::default()).await;
+    assert!(not_idle(fx.svc.prompt(&task, "SAY: second").await));
+    assert!(armed.lock().unwrap().is_none(), "the hook ran");
+    assert_eq!(fx.prompts(&task).len(), 3);
+    fx.finish(&task).await;
+}
+
+/// The refusal comes before the commit: a running turn may still be writing the worktree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn done_commits_nothing_when_a_turn_starts_between_the_reads() {
+    let past_commit = Arc::new(AtomicBool::new(false));
+    let hooks = TaskTestHooks {
+        done_before_t13: Some({
+            let past_commit = past_commit.clone();
+            Arc::new(move || {
+                past_commit.store(true, Ordering::SeqCst);
+                Box::pin(async {})
+            })
+        }),
+        ..TaskTestHooks::default()
+    };
+    let (fx, task, armed) = starts_between_the_reads("agy-done-race", hooks).await;
+    assert!(not_idle(fx.svc.implementation_done(&task, None).await));
+    assert!(armed.lock().unwrap().is_none(), "the hook ran");
+    assert!(!past_commit.load(Ordering::SeqCst));
+    assert_eq!(fx.state(&task), TaskState::Running);
+    fx.finish(&task).await;
+}
+
+/// A task held after its hand-over, before its opening prompt is written.
+async fn before_the_opening_prompt(
+    tag: &str,
+    mut hooks: TaskTestHooks,
+) -> (Fx, TaskId, SessionId, Arc<Notify>) {
+    let (at_prompt, release, hold) = hold_first();
+    hooks.after_hand_over_unlock = Some(hold);
+    let fx = Fx::new(tag, hooks).await;
+    let task = fx.try_create().await.unwrap();
+    reached(&at_prompt).await;
+    assert_eq!(fx.state(&task), TaskState::Running);
+    assert!(fx.sessions_idle(&task));
+    assert!(fx.prompts(&task).is_empty());
+    let session = fx.store.sessions_of(&task).unwrap()[0].id.clone();
+    (fx, task, session, release)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn done_cannot_overtake_the_opening_prompt() {
+    let (fx, task, _, release) =
+        before_the_opening_prompt("agy-opening", TaskTestHooks::default()).await;
+    assert!(not_idle(fx.svc.implementation_done(&task, None).await));
+    assert!(not_idle(fx.svc.prompt(&task, "SAY: mine").await));
+    assert_eq!(fx.state(&task), TaskState::Running);
+    release.notify_one();
+    fx.wait("the opening turn", |fx| {
+        !fx.prompts(&task).is_empty() && fx.sessions_idle(&task)
+    })
+    .await;
+    assert_eq!(fx.prompts(&task), ["orchestrator"]);
+    fx.finish(&task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_withdraws_the_opening_prompt() {
+    let (fx, task, session, release) =
+        before_the_opening_prompt("agy-stop-opening", TaskTestHooks::default()).await;
+    fx.svc.stop_turn(&task).await.unwrap();
+    release.notify_one();
+    fx.wait("the withdrawal", |fx| !fx.svc.prompt_waiting(&session))
+        .await;
+    fx.svc.prompt(&task, "SAY: mine").await.unwrap();
+    fx.wait("the user's turn", |fx| {
+        !fx.prompts(&task).is_empty() && fx.sessions_idle(&task)
+    })
+    .await;
+    assert_eq!(fx.prompts(&task), ["user"]);
+    assert_eq!(count(&received(&fx.record), "session/prompt"), 1);
+    fx.finish(&task).await;
+}
+
+/// The task row cannot be read while the opening prompt is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_opening_prompt_leaves_nothing_waiting() {
+    let prepared = Arc::new(Notify::new());
+    let hooks = TaskTestHooks {
+        after_prepare: Some({
+            let prepared = prepared.clone();
+            Arc::new(move || {
+                prepared.notify_one();
+                Box::pin(async {})
+            })
+        }),
+        ..TaskTestHooks::default()
+    };
+    let (fx, task, session, release) = before_the_opening_prompt("agy-opening-fails", hooks).await;
+    assert!(fx.svc.prompt_waiting(&session));
+    fx.write_task_state(&task, "unreadable");
+    release.notify_one();
+    reached(&prepared).await;
+    fx.write_task_state(&task, "running");
+    assert!(!fx.svc.prompt_waiting(&session));
+    assert!(fx.prompts(&task).is_empty());
+
+    fx.svc.prompt(&task, "SAY: mine").await.unwrap();
+    fx.wait("the user's turn", |fx| {
+        !fx.prompts(&task).is_empty() && fx.sessions_idle(&task)
+    })
+    .await;
+    assert_eq!(fx.prompts(&task), ["user"]);
     fx.finish(&task).await;
 }

@@ -36,7 +36,7 @@ use super::{
 };
 use crate::bound::bound_within;
 use crate::session_runtime::{
-    DispatchGate, PermissionHandler, PromptOrigin, SessionConfig, SessionRuntime,
+    DispatchGate, PermissionHandler, PromptOrigin, SessionConfig, SessionRuntime, WaitingPrompt,
 };
 use crate::{DispatchRefusal, OrchestratorError};
 
@@ -149,7 +149,6 @@ pub(crate) struct Prep {
 enum Prompt {
     First,
     Handoff,
-    None,
 }
 
 impl TaskService {
@@ -587,9 +586,9 @@ impl TaskService {
         rt: Arc<SessionRuntime>,
         text: String,
         origin: PromptOrigin,
+        waiting: WaitingPrompt,
     ) {
         let (this, task) = (self.clone(), task.clone());
-        let waiting = rt.announce_prompt();
         tokio::spawn(async move {
             let session = rt.session_id().clone();
             match rt.prompt_announced(&text, origin, waiting).await {
@@ -767,17 +766,25 @@ impl TaskService {
         } else {
             None
         };
+        // Announced under the lock: no prompt and no "Implementation done" of the user gets ahead.
+        let opening = match (to, had_previous) {
+            (TaskState::Running, false) => Some(Prompt::First),
+            (TaskState::Running, true) => Some(Prompt::Handoff),
+            _ => None,
+        }
+        .map(|prompt| (prompt, rt.announce_prompt()));
         drop(guard);
+        if let Some(hook) = &self.inner.hooks.after_hand_over_unlock {
+            hook().await;
+        }
         self.kick();
         if let Some(start) = review {
             self.spawn_reviewer(task.clone(), start);
         }
-        let prompt = match (to, had_previous) {
-            (TaskState::Running, false) => Prompt::First,
-            (TaskState::Running, true) => Prompt::Handoff,
-            _ => Prompt::None,
-        };
-        self.send_opening_prompt(task, rt, prompt).await
+        match opening {
+            Some((prompt, waiting)) => self.send_opening_prompt(task, rt, prompt, waiting).await,
+            None => Ok(()),
+        }
     }
 
     async fn send_opening_prompt(
@@ -785,6 +792,7 @@ impl TaskService {
         task: &TaskId,
         rt: Arc<SessionRuntime>,
         prompt: Prompt,
+        waiting: WaitingPrompt,
     ) -> Result<(), TaskError> {
         let row = self.row(task).await?;
         let issue_title = lock(&self.inner.meta)
@@ -792,7 +800,6 @@ impl TaskService {
             .and_then(|m| m.issue_title.clone());
         let issue_url = self.issue_url(task).await?;
         let (text, origin) = match prompt {
-            Prompt::None => return Ok(()),
             Prompt::First => {
                 let issue = issue_url
                     .as_deref()
@@ -813,7 +820,7 @@ impl TaskService {
                 (text, PromptOrigin::Handoff)
             }
         };
-        self.send_orchestrator_prompt(task, rt, text, origin);
+        self.send_orchestrator_prompt(task, rt, text, origin, waiting);
         Ok(())
     }
 

@@ -39,7 +39,7 @@ export interface VerdictView {
 
 /**
  * A reviewer is open: every review command is refused. `close_failed`: only pause or cancel closes it. `closing`: its
- * round is over and it is being closed, so `verdict` and `failure` are that round's own.
+ * round is over and it is being closed, so `failure`, and `verdict` if the round recorded one, are that round's own.
  */
 export interface ReviewerStatus {
   close_failed: boolean;
