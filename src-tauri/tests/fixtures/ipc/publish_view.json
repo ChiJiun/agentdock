@@ -104,6 +104,7 @@
     "not_task_branch",
     "bad_git_argument",
     "push_unconfirmed",
+    "commit_identity_missing",
     "git_timeout",
     "git_failed",
     "untrusted_repo_config",

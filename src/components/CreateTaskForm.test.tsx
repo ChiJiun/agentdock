@@ -8,7 +8,7 @@ import reportFixture from '../../src-tauri/tests/fixtures/ipc/adapter_report.jso
 import { CreateTaskForm, ERROR_TEXT_CODES, OBJECTIVE_MAX } from './CreateTaskForm';
 import { LanguageProvider } from '../i18n/context';
 import type { Locale } from '../i18n/language';
-import { catalogs } from '../i18n/messages';
+import { catalogs, t, type MessageKey } from '../i18n/messages';
 import { adapterTest, forgetAdapterReports, isAdapterReportView, type AdapterConfig, type AdapterReportView } from '../ipc/adapters';
 import type { ProjectView } from '../ipc/projects';
 import { TASK_ERROR_CODES } from '../ipc/tasks';
@@ -312,7 +312,7 @@ describe('CreateTaskForm', () => {
       const { page } = await render({}, locale);
       await typeObjective(page, 'Go');
       await act(async () => { createButton(page).click(); });
-      expect(page.querySelector('[role="alert"]')!.textContent, `${locale} ${code}`).toBe(catalogs[locale][`tasks.error.${code}` as keyof typeof catalogs[Locale]]);
+      expect(page.querySelector('[role="alert"]')!.textContent, `${locale} ${code}`).toBe(t(locale, `tasks.error.${code}` as MessageKey, { message: 'detail' }));
       act(() => root?.unmount());
       page.remove();
     }

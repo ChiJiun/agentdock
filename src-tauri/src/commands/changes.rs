@@ -259,11 +259,70 @@ fn read_error(_: agentdock_store::Error) -> IpcError {
     }
 }
 
-/// The wrapper's messages are redacted and never contain config values.
+/// The wrapper's messages are redacted (secrets, the home folder) and never contain config values.
+/// Other absolute paths are cut here: a user name can be in them too.
+pub(crate) fn git_message(e: &GitError) -> String {
+    cut_absolute_paths(&e.to_string())
+}
+
+/// `D:/a b/.git/index.lock` -> `…/.git/index.lock`, `/srv/a/b` -> `…/b`. An unquoted path with
+/// spaces is cut up to its last separator before the next punctuation.
+fn cut_absolute_paths(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let before = out.chars().next_back();
+        let quote = before.filter(|b| matches!(b, '\'' | '"' | '`'));
+        let boundary = quote.is_some()
+            || matches!(before, None | Some(' ' | '(' | '='))
+            || out.ends_with("file:");
+        if !boundary || !starts_absolute(rest) {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+            continue;
+        }
+        let end = match quote {
+            Some(q) => rest.find(q),
+            None => [": ", "; ", ", ", ")"]
+                .iter()
+                .filter_map(|stop| rest.find(stop))
+                .min(),
+        }
+        .unwrap_or(rest.len());
+        let path = rest[..end].replace('\\', "/");
+        let keep = path
+            .rfind("/.git/")
+            .or_else(|| path.trim_end_matches('/').rfind('/'))
+            .map_or(0, |i| i + 1);
+        out.push_str("…/");
+        out.push_str(&path[keep..]);
+        rest = &rest[end..];
+    }
+    out
+}
+
+fn starts_absolute(text: &str) -> bool {
+    let separator = |b: &u8| matches!(b, b'/' | b'\\');
+    match text.as_bytes() {
+        [drive, b':', s, ..] if drive.is_ascii_alphabetic() => separator(s),
+        [s, next, ..] => separator(s) && *next != b' ',
+        _ => false,
+    }
+}
+
+fn git_code(e: &GitError) -> &'static str {
+    match e {
+        GitError::UntrustedRepoConfig(_) | GitError::ConfigChangedDuringRun(_) => {
+            "untrusted_repo_config"
+        }
+        _ => "git_failed",
+    }
+}
+
 fn git_error(e: GitError) -> IpcError {
     IpcError {
-        code: "git_failed".to_string(),
-        message: e.to_string(),
+        code: git_code(&e).to_string(),
+        message: git_message(&e),
     }
 }
 
@@ -274,11 +333,14 @@ pub(crate) fn diff_error_code(e: &DiffError) -> &'static str {
         DiffError::Sensitive => "sensitive_file",
         DiffError::Binary => "binary_file",
         DiffError::NotReadable => "file_not_readable",
-        DiffError::Git(_) => "git_failed",
+        DiffError::Git(e) => git_code(e),
     }
 }
 
 fn diff_error(e: DiffError) -> IpcError {
+    if let DiffError::Git(e) = e {
+        return git_error(e);
+    }
     IpcError {
         code: diff_error_code(&e).to_string(),
         message: e.to_string(),
@@ -451,6 +513,7 @@ mod tests {
             DiffError::Binary,
             DiffError::NotReadable,
             DiffError::Git(GitError::BadArgument),
+            DiffError::Git(GitError::UntrustedRepoConfig(vec![])),
         ]
         .iter()
         .map(|e| diff_error_code(e).to_string())
@@ -463,6 +526,62 @@ mod tests {
             .map(|v| v.as_str().unwrap().to_string())
             .collect();
         assert_eq!(codes, fixture);
+    }
+
+    #[test]
+    fn untrusted_repo_config_has_its_own_code() {
+        for (e, code) in [
+            (
+                GitError::UntrustedRepoConfig(vec![]),
+                "untrusted_repo_config",
+            ),
+            (
+                GitError::ConfigChangedDuringRun(vec![]),
+                "untrusted_repo_config",
+            ),
+            (GitError::SubmoduleLimit, "git_failed"),
+        ] {
+            assert_eq!(diff_error_code(&DiffError::Git(e)), code);
+        }
+        let ipc = git_error(GitError::UntrustedRepoConfig(vec![]));
+        assert_eq!(ipc.code, "untrusted_repo_config");
+        assert!(ipc.message.contains("does not allow"), "{}", ipc.message);
+    }
+
+    #[test]
+    fn git_message_has_no_absolute_path() {
+        for (raw, shown) in [
+            (
+                "fatal: Unable to create 'D:/Code/some one/repo/.git/index.lock': File exists.",
+                "fatal: Unable to create '…/.git/index.lock': File exists.",
+            ),
+            (
+                r"error: open(C:\Users\some one\a.txt): Permission denied",
+                "error: open(…/a.txt): Permission denied",
+            ),
+            (
+                "core.hookspath (file:/srv/some one/repo/.git/config): can run a program",
+                "core.hookspath (file:…/.git/config): can run a program",
+            ),
+            (
+                "fatal: not a git repository: /srv/some one/repo",
+                "fatal: not a git repository: …/repo",
+            ),
+            (
+                "see ~/repo, https://example.invalid/a/b and src/a.rs / b",
+                "see ~/repo, https://example.invalid/a/b and src/a.rs / b",
+            ),
+        ] {
+            assert_eq!(cut_absolute_paths(raw), shown);
+        }
+        let failed = || GitError::Failed {
+            status: 128,
+            stderr: "cannot open /srv/someone/x".into(),
+        };
+        for ipc in [git_error(failed()), diff_error(DiffError::Git(failed()))] {
+            assert!(ipc.message.contains("…/x"), "{}", ipc.message);
+            assert!(!ipc.message.contains("someone"), "{}", ipc.message);
+        }
     }
 
     fn read_error_code() -> String {

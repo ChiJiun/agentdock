@@ -47,6 +47,10 @@ pub enum WriteError {
     /// another ref reported, `[remote failure]`, ...): it may have landed.
     #[error("push outcome not confirmed: {0}")]
     Unconfirmed(String),
+    /// `git commit` found no usable `user.name` / `user.email`. No commit was made; the changes
+    /// stay staged.
+    #[error("git has no user name and e-mail for commits")]
+    IdentityMissing,
     #[error(transparent)]
     Git(#[from] GitError),
 }
@@ -72,7 +76,8 @@ impl WriteError {
             WriteError::Unconfirmed(_) => false,
             WriteError::NothingToCommit
             | WriteError::SensitiveFiles(_)
-            | WriteError::BadMessage => true,
+            | WriteError::BadMessage
+            | WriteError::IdentityMissing => true,
         }
     }
 }
@@ -92,6 +97,12 @@ fn ok(out: GitOutput) -> Result<GitOutput, GitError> {
             stderr: out.stderr,
         })
     }
+}
+
+/// stderr of `git commit` without an author identity (redacted, whitespace-collapsed). A
+/// translated git does not match: its text then reaches the user as [`GitError::Failed`].
+fn is_missing_identity(stderr: &str) -> bool {
+    stderr.contains("Please tell me who you are")
 }
 
 fn first_line(out: &GitOutput) -> String {
@@ -189,7 +200,13 @@ pub async fn commit_all(
         return Err(WriteError::SensitiveFiles(sensitive));
     }
     git.run_ok(worktree, &["commit", "-m", message], TIMEOUT_DEFAULT)
-        .await?;
+        .await
+        .map_err(|e| match e {
+            GitError::Failed { stderr, .. } if is_missing_identity(&stderr) => {
+                WriteError::IdentityMissing
+            }
+            e => e.into(),
+        })?;
     let head = git
         .run_ok(
             worktree,
@@ -527,7 +544,10 @@ pub async fn remote_ref_sha(
 mod tests {
     use std::time::Duration;
 
-    use super::{log_entries, push_argv, read_porcelain, staged_entries, PushReport, WriteError};
+    use super::{
+        is_missing_identity, log_entries, push_argv, read_porcelain, staged_entries, PushReport,
+        WriteError,
+    };
     use crate::git::GitError;
 
     const DST: &str = "refs/heads/agentdock/task-0123456789ab";
@@ -535,6 +555,21 @@ mod tests {
 
     fn line(flag: &str, to: &str, summary: &str) -> String {
         format!("To agentdocktest::k\n{flag}\t{SHA}:{to}\t{summary}\nDone\n")
+    }
+
+    #[test]
+    fn missing_identity_is_recognised() {
+        assert!(is_missing_identity(
+            "Author identity unknown *** Please tell me who you are. Run git config --global \
+             user.email \"you@example.com\""
+        ));
+        for other in [
+            "fatal: Unable to create '.git/index.lock': File exists.",
+            "error: gpg failed to sign the data",
+            "",
+        ] {
+            assert!(!is_missing_identity(other), "{other}");
+        }
     }
 
     #[test]

@@ -55,7 +55,7 @@ export function useTaskActionRunner(taskId: string, onChanged: () => void) {
             ? (err as { message: string }).message
             : String(err);
           setError(describe?.(err) ?? (code !== undefined && ERROR_TEXT_CODES.includes(code)
-            ? tr(`tasks.error.${code}` as MessageKey)
+            ? tr(`tasks.error.${code}` as MessageKey, { message })
             : tr('tasks.error.unknown', { message })));
           setBusy(false);
         }

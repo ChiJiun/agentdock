@@ -154,6 +154,14 @@ describe('TaskComposer', () => {
     expect(zh['composer.error.bad_objective']).toContain('20,000');
   });
 
+  it('fills in the backend message where the text asks for it', async () => {
+    tauri.invoke.mockRejectedValue({ code: 'sensitive_files', message: '.env' });
+    const { page } = await render(task('running'), IDLE);
+    await type(page, 'x');
+    await click(sendButton(page));
+    expect(page.querySelector('[role="alert"]')?.textContent).toBe(en['tasks.error.sensitive_files'].replace('{message}', '.env'));
+  });
+
   it('has an en and a zh-TW text for every task error code a Composer action can show', () => {
     for (const code of [...TASK_ERROR_CODES, 'starting', 'startup_failed']) {
       const key = `tasks.error.${code}` as keyof typeof en;

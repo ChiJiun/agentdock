@@ -73,7 +73,7 @@ export function Composer({ onSubmit, busy = false, waiting = false, onStop, onPa
     const message = typeof err === 'object' && err !== null && typeof (err as { message?: unknown }).message === 'string'
       ? (err as { message: string }).message : String(err);
     setError(code !== undefined && OWN_ERROR_CODES.includes(code) ? tr(`composer.error.${code}` as MessageKey)
-      : code !== undefined && ERROR_CODES.includes(code) ? tr(`tasks.error.${code}` as MessageKey)
+      : code !== undefined && ERROR_CODES.includes(code) ? tr(`tasks.error.${code}` as MessageKey, { message })
         : tr('tasks.error.unknown', { message }));
   };
 

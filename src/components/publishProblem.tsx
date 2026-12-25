@@ -15,17 +15,18 @@ function publishText(tr: Translate, failure: PublishFailure): string {
   return `${tr(`publish.error.${failure.code}`)} ${tr(`publish.fix.${failure.code}`)}`;
 }
 
-/** What went wrong and what to do. The backend's English `message` is shown only for a task command's unknown code. */
+/** What went wrong and what to do. The backend's English `message` is shown only for a task command, where the text asks for it. */
 export function problemText(tr: Translate, err: unknown, family: PublishFamily): string {
   const failure = publishFailureOf(err);
   if (family === 'publish') return failure === undefined ? tr('publish.error.unknown') : publishText(tr, failure);
   const code = ipcErrorCode(err);
   if (code === 'transition_refused') return tr('pr.error.changed');
   if (code === 'ci_not_accepted') return tr('ci.notAccepted');
-  if (code !== undefined && TASK_TEXT_CODES.includes(code)) return tr(`tasks.error.${code}` as MessageKey);
+  const raw = (err as { message?: unknown } | null | undefined)?.message;
+  const message = typeof raw === 'string' ? raw : String(err);
+  if (code !== undefined && TASK_TEXT_CODES.includes(code)) return tr(`tasks.error.${code}` as MessageKey, { message });
   if (failure !== undefined) return publishText(tr, failure);
-  const message = (err as { message?: unknown } | null | undefined)?.message;
-  return tr('tasks.error.unknown', { message: typeof message === 'string' ? message : String(err) });
+  return tr('tasks.error.unknown', { message });
 }
 
 /** The data of a publish failure. Repository text: text nodes only. */

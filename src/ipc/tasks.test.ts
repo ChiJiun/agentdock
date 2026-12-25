@@ -34,6 +34,16 @@ describe('tasks IPC (P8-3a a3-1)', () => {
     }
   });
 
+  it('texts_that_quote_the_backend_have_its_placeholder', () => {
+    for (const locale of ['en-US', 'zh-TW'] as const) {
+      const table = catalogs[locale] as Readonly<Record<string, string>>;
+      for (const code of ['git_failed', 'untrusted_repo_config', 'sensitive_files']) {
+        expect(table[`tasks.error.${code}`], `${locale} ${code}`).toContain('{message}');
+      }
+      expect(table['changes.error.untrusted_repo_config']).toBe(table['tasks.error.untrusted_repo_config']);
+    }
+  });
+
   it('fixture_view_matches_type_guard', () => {
     expect(isTaskView(fixture.view)).toBe(true);
     expect(isTaskView({ ...fixture.view, acceptance: acceptance.checklist })).toBe(true);
