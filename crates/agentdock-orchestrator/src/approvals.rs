@@ -714,6 +714,12 @@ pub struct ApprovalService {
     /// `policy.json` at the same time, so the second one sees the first one's digest.
     policy_save: Arc<tokio::sync::Mutex<()>>,
     refusal_observer: OnceLock<Arc<dyn RefusalObserver>>,
+    /// [`ApprovalService::set_before_policy_approval_for_tests`].
+    before_policy_approval: OnceLock<Arc<dyn Fn() + Send + Sync>>,
+    /// Replaces the policy's decision in `execute_guarded`: no operation kind is auto-approvable
+    /// (P4-7 Q1), so only this lets a test reach a policy approval there.
+    #[cfg(test)]
+    pub(crate) guarded_decision: Option<PolicyDecision>,
     #[cfg(test)]
     save_probe: Arc<SaveProbe>,
 }
@@ -1605,11 +1611,28 @@ fn option_kind(kind: PermissionKind) -> Option<AcpPermissionOptionKind> {
 /// The tier [`tighten`] applies to the task's requests (P2-10 §5 P2-10b step 5). A read error
 /// counts as `Tier4`: the stricter tier can only send a request to the user.
 ///
-/// Read outside the transaction that records the request: a tier changed in between is not seen
-/// by this request. Only the user changes a tier, and no command does yet; P2-10b, which adds
-/// one, re-reads the tier when it records the request and tightens again (stricter only).
+/// Read outside the transaction that records the decision, so the user can raise the tier in
+/// between: [`tier_still_approves`] reads it again there.
 pub(crate) fn tier_for_task(store: &Store, task: &TaskId) -> PolicyTier {
-    store.policy_tier_for_task(task).unwrap_or_else(|e| {
+    tier_or_strictest(store.policy_tier_for_task(task), task)
+}
+
+/// Whether a policy approval of `rec` stands under the tier that holds in `tx`, the transaction
+/// that records it (P2-10 §11). A tier lowered in between changes nothing: this only takes an
+/// approval back.
+fn tier_still_approves(tx: &Tx<'_>, rec: &Record, rule_id: &str) -> bool {
+    let approve = PolicyDecision::Approve {
+        rule_id: rule_id.to_owned(),
+    };
+    let tier = tier_or_strictest(tx.policy_tier_for_task(&rec.task), &rec.task);
+    matches!(
+        tighten(approve, rec.class(), tier),
+        PolicyDecision::Approve { .. }
+    )
+}
+
+fn tier_or_strictest(read: agentdock_store::Result<PolicyTier>, task: &TaskId) -> PolicyTier {
+    read.unwrap_or_else(|e| {
         let error = store_error_kind(&e);
         tracing::warn!(task_id = %task.as_str(), error, "policy tier unreadable; tier 4 applies");
         PolicyTier::Tier4
@@ -1796,6 +1819,9 @@ impl ApprovalService {
             in_flight: crate::guarded::Registry::default(),
             policy_save: Arc::new(tokio::sync::Mutex::new(())),
             refusal_observer: OnceLock::new(),
+            before_policy_approval: OnceLock::new(),
+            #[cfg(test)]
+            guarded_decision: None,
             #[cfg(test)]
             save_probe: Arc::default(),
         }
@@ -1818,6 +1844,13 @@ impl ApprovalService {
     #[doc(hidden)]
     pub fn has_refusal_observer(&self) -> bool {
         self.refusal_observer.get().is_some()
+    }
+
+    /// **Tests only.** `hook` runs (blocking) after the policy decided to approve a request and
+    /// before the transaction that records the approval; a second call changes nothing.
+    #[doc(hidden)]
+    pub fn set_before_policy_approval_for_tests(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.before_policy_approval.set(hook);
     }
 
     /// The redactor of titles and option names (the app's, with its known secrets and home
@@ -2096,6 +2129,8 @@ impl ApprovalService {
     }
 
     /// Commits one resolution of `id` and then answers the agent. The caller holds `self.lock`.
+    /// A policy approval that the tier no longer allows is not recorded: the approval stays
+    /// pending for the user, as if the policy had said [`PolicyDecision::AskUser`].
     pub(crate) async fn resolve_locked(
         &self,
         id: &ApprovalId,
@@ -2105,13 +2140,27 @@ impl ApprovalService {
     ) -> Result<(), ApprovalError> {
         let store = Arc::clone(&self.store);
         let approval = id.clone();
+        let by_policy = actor == ActorKind::Policy && outcome == Outcome::Approved;
+        let hook = self.before_policy_approval.get().filter(|_| by_policy);
+        let hook = hook.cloned();
         let resolved = blocking(move || {
+            if let Some(hook) = hook {
+                hook();
+            }
             run_tx(&store, |tx| {
                 let rec = read_record(tx, &approval)?.ok_or(ApprovalError::NotFound)?;
-                resolve_in_tx(tx, &store, &rec, outcome, actor, rule.as_deref())
+                if by_policy && !tier_still_approves(tx, &rec, rule.as_deref().unwrap_or_default())
+                {
+                    return Ok(None);
+                }
+                resolve_in_tx(tx, &store, &rec, outcome, actor, rule.as_deref()).map(Some)
             })
         })
         .await??;
+        let Some(resolved) = resolved else {
+            tracing::info!(approval_id = %id.as_str(), "the project tier was raised; the user decides");
+            return Ok(());
+        };
         // Committed: the card is gone whether or not there is an agent to answer.
         self.forget_card(id);
         if let Some(decision) = resolved.answer {

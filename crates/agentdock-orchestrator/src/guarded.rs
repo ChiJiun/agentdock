@@ -8,7 +8,8 @@
 //!    (policy) + for a blocking request T12 / T33 / T40 (policy).
 //! 2. The policy decides ([`decide`] with the operation kind's class; user-only kinds always go
 //!    to the user), or the user, the expiry loop or a phase exit resolves the approval through
-//!    the P4-3a paths. Anything but `approved` ends here.
+//!    the P4-3a paths. Anything but `approved` ends here. A policy approval re-reads the project
+//!    tier in the transaction that records it (`ApprovalService::resolve_locked`).
 //! 3. One transaction: `operation.started` (orchestrator). **Only after it committed** the effect
 //!    is spawned. A refused start closes the unused grant (`invalidated` + `abandoned`).
 //! 4. One transaction with the result: `operation.succeeded` / `operation.failed` (integration),
@@ -608,6 +609,8 @@ impl ApprovalService {
             let _serial = self.lock.lock().await;
             let (store, rules) = (Arc::clone(&self.store), Arc::clone(&self.rules));
             let task = task.clone();
+            #[cfg(test)]
+            let forced = self.guarded_decision.clone();
             let (project, decision) = blocking(move || {
                 let class = operation_class(kind);
                 let decision = tighten(
@@ -615,6 +618,8 @@ impl ApprovalService {
                     class,
                     tier_for_task(&store, &task),
                 );
+                #[cfg(test)]
+                let decision = forced.unwrap_or(decision);
                 run_tx(&store, |tx| {
                     if let Some(gate) = gate {
                         p.recorded.supersedes_operation_id = gate(tx)?;
@@ -785,6 +790,167 @@ impl ApprovalService {
             Err(_) => Err(GuardError::Rejected(
                 "aborted operations did not record their outcome within 15 s".into(),
             )),
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use agentdock_core::payload::project::{
+        DeclarationState, DeclarationStatus, PolicyTier, ProjectPolicyTierChangedPayload,
+        ProjectRegisteredPayload, TierBasis,
+    };
+    use agentdock_core::AuthorityId;
+
+    use crate::approvals::{SystemClock, UserDecision, DEFAULT_ACP_TTL};
+
+    /// Task in `pr` with a clean checkpoint (as `IN_PR` of `tests/guarded_operations.rs`).
+    const IN_PR: usize = 37;
+
+    fn basis(tier: PolicyTier) -> TierBasis {
+        TierBasis {
+            suggested_tier: tier,
+            detector_tier: tier,
+            rules_version: "test".into(),
+            evidence: vec![],
+            evidence_truncated: false,
+            listing_truncated: false,
+            declaration: DeclarationState {
+                status: DeclarationStatus::Absent,
+                tier: None,
+                sha256: None,
+            },
+        }
+    }
+
+    fn project_event(store: &Store, project: &ProjectId, body: &EventBody) {
+        store
+            .transact(|tx| crate::projects::append(store, tx, project, body, vec![]))
+            .unwrap();
+    }
+
+    /// P2-10 §11: the user raises the tier after the policy decided and before its approval of a
+    /// guarded operation is recorded. The decision itself is forced (`guarded_decision`); the
+    /// first round shows that such an approval is recorded and runs the effect at tier 2.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tier_raised_between_decide_and_record_asks_user() {
+        for raised in [false, true] {
+            let dir = tempfile::Builder::new()
+                .prefix("agent dock 測試-guarded-tier-")
+                .tempdir()
+                .unwrap();
+            let store = Arc::new(
+                Store::open(agentdock_store::OpenOptions {
+                    path: dir.path().join("事件 store.db"),
+                    authority: AuthorityId::local(),
+                })
+                .unwrap(),
+            );
+            let fixture = include_str!("../../../docs/contracts/fixtures/01-happy-path-pr.jsonl");
+            let mut last = None;
+            for line in fixture.lines().take(IN_PR) {
+                let env: EventEnvelope = serde_json::from_str(line).unwrap();
+                last = Some(env.clone());
+                store.replay_fixture_event(env).unwrap();
+            }
+            let last = last.unwrap();
+            let (task, project) = (last.task_id.unwrap(), last.project_id.unwrap());
+            let body = EventBody::ProjectRegistered(ProjectRegisteredPayload {
+                name: "tier test".into(),
+                local_path: "C:\\agentdock tier test".into(),
+                remote_origin: None,
+                environment_id: "local".into(),
+                default_branch: None,
+                policy_tier: Some(PolicyTier::Tier2),
+                tier_basis: Some(basis(PolicyTier::Tier2)),
+            });
+            project_event(&store, &project, &body);
+
+            let mut svc = ApprovalService::new(
+                Arc::clone(&store),
+                dir.path().join("policy.json"),
+                Arc::new(SystemClock),
+                DEFAULT_ACP_TTL,
+            );
+            svc.guarded_decision = Some(PolicyDecision::Approve {
+                rule_id: "forced".into(),
+            });
+            if raised {
+                let (store, project) = (Arc::clone(&store), project.clone());
+                svc.set_before_policy_approval_for_tests(Arc::new(move || {
+                    let body =
+                        EventBody::ProjectPolicyTierChanged(ProjectPolicyTierChangedPayload {
+                            from: PolicyTier::Tier2,
+                            to: PolicyTier::Tier3,
+                            basis: basis(PolicyTier::Tier3),
+                        });
+                    project_event(&store, &project, &body);
+                }));
+            }
+            let svc = Arc::new(svc);
+            let ran = Arc::new(AtomicBool::new(false));
+            let req = OperationRequest {
+                task_id: task.clone(),
+                kind: OperationKind::PrCreate,
+                target: serde_json::json!({
+                    "description": "open PR", "ref": "agentdock/0001", "base": "main"
+                }),
+                reconcile_strategy: ReconcileStrategy::PrLookupByHead,
+                return_state: Some(ApprovalReturnState::Pr),
+                supersedes_operation_id: None,
+            };
+            let run = {
+                let (svc, ran) = (Arc::clone(&svc), Arc::clone(&ran));
+                tokio::spawn(async move {
+                    let effect = move || {
+                        ran.store(true, Ordering::SeqCst);
+                        std::future::ready(EffectOutcome::Succeeded {
+                            result: serde_json::json!({"pr_number": 7}),
+                        })
+                    };
+                    svc.execute_guarded(req, effect).await
+                })
+            };
+            if raised {
+                let card = loop {
+                    if let Some(p) = svc.pending(&task).await.unwrap().pop() {
+                        break p;
+                    }
+                    assert!(!run.is_finished(), "nobody was asked");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                };
+                // Waits for the service lock, so after the policy's attempt.
+                svc.resolve_by_user(
+                    &task,
+                    &card.approval_id,
+                    UserDecision::Deny,
+                    &card.operation_fingerprint,
+                )
+                .await
+                .expect("the approval still waits for the user");
+            }
+            let result = tokio::time::timeout(Duration::from_secs(20), run)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(ran.load(Ordering::SeqCst), !raised, "{result:?}");
+            let resolved: Vec<_> = store
+                .events_after(&AuthorityId::local(), last.seq, 1_000)
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.event_type.as_str() == "approval.resolved")
+                .collect();
+            assert_eq!(resolved.len(), 1);
+            if raised {
+                assert!(matches!(result, Err(GuardError::Denied)), "{result:?}");
+                assert_eq!(resolved[0].actor.kind, ActorKind::User);
+            } else {
+                assert!(result.is_ok(), "{result:?}");
+                assert_eq!(resolved[0].actor.kind, ActorKind::Policy);
+                assert_eq!(resolved[0].payload["policy_rule_id"], "forced");
+            }
         }
     }
 }

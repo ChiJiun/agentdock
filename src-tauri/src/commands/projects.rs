@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use agentdock_core::ProjectId;
 use agentdock_integrations::git::GitError;
+use agentdock_orchestrator::project_tier::TierError;
 use agentdock_orchestrator::projects::{ProjectError, RegisterProject};
 use agentdock_store::ProjectRow;
 use serde::Serialize;
@@ -84,6 +85,16 @@ fn project_error(err: ProjectError) -> IpcError {
     }
 }
 
+/// The command sends no tier yet, so `register` gives a `ProjectError` or a store error; the other
+/// variants get their own codes when it does (P2-10b).
+fn register_error(err: TierError) -> IpcError {
+    project_error(match err {
+        TierError::Project(e) => e,
+        TierError::Store(e) => ProjectError::Store(e),
+        other => ProjectError::Store(agentdock_store::Error::Rejected(other.to_string())),
+    })
+}
+
 /// Live projects, ordered by name.
 #[tauri::command]
 pub async fn projects_list(
@@ -118,9 +129,13 @@ pub(crate) async fn project_register_in(
     let ready = state.ready()?;
     let id = ready
         .project_registry
-        .register(RegisterProject { path, name })
+        .register(RegisterProject {
+            path,
+            name,
+            tier: None,
+        })
         .await
-        .map_err(project_error)?;
+        .map_err(register_error)?;
     let store = Arc::clone(&ready.store);
     when_ready(state, move || match store.project(&id) {
         Ok(Some(row)) => Ok(ProjectView::from(&row)),

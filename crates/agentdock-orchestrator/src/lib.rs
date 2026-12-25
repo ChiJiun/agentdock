@@ -20,6 +20,8 @@
 //! - [`guarded`] (P4-3b): [`ApprovalService::execute_guarded`], every non-repeatable operation
 //!   AgentDock itself performs: record intent → host-policy approval → started → effect → result;
 //!   the effect runs only after `operation.started` committed.
+//! - [`project_tier`] (P2-10b): `ProjectTierService`, the read-only tier assessment of a
+//!   repository and the user's confirmation of a tier.
 //! - [`publish`] (P7-2a): [`PublishService`], commit with a checkpoint, `git_push` of the tested
 //!   commit through `execute_guarded`, and read-only push reconciliation.
 //! - [`publish_pr`] (P7-2b): [`PublishService::create_pr`] through `execute_guarded` and the user's
@@ -40,6 +42,7 @@ mod error;
 pub mod guarded;
 mod lookalike;
 mod mode_guard;
+pub mod project_tier;
 pub mod projects;
 pub mod publish;
 pub mod publish_pr;
