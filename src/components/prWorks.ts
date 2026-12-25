@@ -21,8 +21,10 @@ export interface PrWork {
   /** The state last listed. */
   state: TaskState;
   /** The command in progress. `done` never rejects: it ends after `outcome` is written. */
-  sending?: { kind: 'push' | 'check' | 'reconcile' | 'preview' | 'create'; done: Promise<void> };
+  sending?: { kind: 'push' | 'check' | 'reconcile' | 'preview' | 'create' | 'accept' | 'send_back' | 'give_up'; done: Promise<void> };
   outcome?: PrOutcome;
+  /** The note of "Send back" in `ci`, until it was sent. */
+  note?: string;
   form?: PrForm;
   /** What the user was shown, and the very request it was made from: only these two are sent. */
   preview?: { text: PrText; shown: PrPreview };
@@ -34,12 +36,12 @@ export interface PrWork {
  */
 export type PrWorks = Map<string, PrWork>;
 
-/** `undefined`: the state alone does not tell, an approval or a failure belongs to any phase. */
+/** `undefined`: the state alone does not tell, an approval, a failure or an end belongs to any phase. */
 function inPrPart(task: TaskView): boolean | undefined {
   switch (task.state) {
     case 'pr': case 'ci': return true;
     case 'interrupted': return task.interruption?.phase === 'pr' || task.interruption?.phase === 'ci';
-    case 'awaiting_approval': case 'failed': return undefined;
+    case 'awaiting_approval': case 'failed': case 'completed': return undefined;
     default: return false;
   }
 }
@@ -68,9 +70,12 @@ export function notePrTasks(works: PrWorks, tasks: readonly TaskView[]): void {
   }
 }
 
-/** Only then is `task_pr_status` read: every other task has nothing to show and must not depend on that command. */
+/**
+ * Only then is `task_pr_status` read: every other task has nothing to show and must not depend on that command. A completed
+ * task is always asked, because only the answer tells whether it has a pull request.
+ */
 export function showsPrPanel(works: PrWorks, task: TaskView): boolean {
-  return inPrPart(task) !== false && works.has(task.task_id);
+  return task.state === 'completed' || (inPrPart(task) !== false && works.has(task.task_id));
 }
 
 /** Starts `action` unless a command of this task runs. The outcome is written even when no panel is mounted any more. */

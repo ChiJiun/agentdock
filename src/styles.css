@@ -1707,6 +1707,7 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible 
 .pr-phase-panel ul { display:flex; flex-direction:column; gap:8px; margin:0; padding-left:18px }
 .pr-phase-panel code, .pr-evidence { overflow-wrap:anywhere }
 .pr-evidence { white-space:pre-wrap }
+.pr-check-name { overflow-wrap:anywhere }
 .pr-form, .pr-preview { display:flex; flex-direction:column; gap:8px }
 .pr-form textarea { resize:vertical; font:inherit }
 .pr-preview:focus-visible { outline:2px solid #b4d6a5; outline-offset:2px }
