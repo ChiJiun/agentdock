@@ -757,7 +757,7 @@ pub(crate) mod tests {
 
     // ---- a task in `pr` with a fake `gh` --------------------------------------------------------
 
-    fn git_ok(dir: &Path, args: &[&str]) -> String {
+    pub(crate) fn git_ok(dir: &Path, args: &[&str]) -> String {
         let out = std::process::Command::new("git")
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")

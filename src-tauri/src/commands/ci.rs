@@ -149,6 +149,7 @@ pub(crate) async fn task_fail_pr_in(state: &AppState, raw_task_id: &str) -> Resu
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use std::sync::Arc;
 
     use agentdock_core::{
@@ -163,9 +164,10 @@ mod tests {
     use serde_json::{json, Value};
     use tauri::async_runtime::block_on;
 
+    use crate::commands::publish::task_push_in;
     use crate::commands::publish::tests::{
-        checks_rule, create_rule, no_pr_rule, pull_rule, ready_state, repo_rule, temp_dir, Fx,
-        PUSHED_SHA,
+        checks_rule, create_rule, git_ok, no_pr_rule, pull_rule, ready_state, repo_rule, temp_dir,
+        Fx, PUSHED_SHA,
     };
     use crate::commands::tasks::{project_lookup, task_error_code, task_error_samples};
 
@@ -213,26 +215,29 @@ mod tests {
 
     #[test]
     fn pr_status_view_matches_fixture() {
-        let passed = CheckRow {
-            id: CheckId::generate(),
-            task_id: TaskId::generate(),
-            name: "CI / build".into(),
-            origin: CheckOrigin::Ci,
-            state: CheckState::Passed,
-            exit_code: None,
-            started_seq: 1,
+        let green_with = |recorded: CheckState| {
+            let row = CheckRow {
+                id: CheckId::generate(),
+                task_id: TaskId::generate(),
+                name: "CI / build".into(),
+                origin: CheckOrigin::Ci,
+                state: recorded,
+                exit_code: None,
+                started_seq: 1,
+            };
+            let mut green = view(TaskState::Ci, &[row], Some(&CiStatus::Success), None);
+            let PhaseView::Ci { checks, .. } = &mut green.phase.phase else {
+                panic!("not in ci")
+            };
+            checks[0].url = Some("https://github.com/o/r/actions/runs/1/job/2".into());
+            green.pull_request = Some(RecordedPr {
+                number: 12,
+                url: "https://github.com/o/r/pull/12".into(),
+            });
+            green.pushed_sha = Some("a".repeat(40));
+            green.ci_watch = CiWatchState::Polling;
+            green
         };
-        let mut green = view(TaskState::Ci, &[passed], Some(&CiStatus::Success), None);
-        let PhaseView::Ci { checks, .. } = &mut green.phase.phase else {
-            panic!("not in ci")
-        };
-        checks[0].url = Some("https://github.com/o/r/actions/runs/1/job/2".into());
-        green.pull_request = Some(RecordedPr {
-            number: 12,
-            url: "https://github.com/o/r/pull/12".into(),
-        });
-        green.pushed_sha = Some("a".repeat(40));
-        green.ci_watch = CiWatchState::Polling;
         let missing = [PublishBlocker::NotPushedThisRound, PublishBlocker::NoPr];
         let mut failed_push = view(TaskState::Pr, &[], None, Some(&missing));
         failed_push.can_give_up = true;
@@ -254,7 +259,9 @@ mod tests {
             "views": {
                 "pr": view(TaskState::Pr, &[], None, None),
                 "failed_push": failed_push,
-                "ci": green,
+                "ci": green_with(CheckState::Passed),
+                "ci_green_not_recorded": green_with(CheckState::Running),
+                "ci_green_after_a_failure": green_with(CheckState::Failed),
                 "open_operations": lost_push,
                 "completed": view(TaskState::Completed, &[], None, None),
             },
@@ -434,6 +441,43 @@ mod tests {
         assert_eq!(fx.state_now(), TaskState::Ci);
         send("rename the parser").unwrap();
         assert_ne!(fx.state_now(), TaskState::Ci);
+    }
+
+    /// A push refused for the worktree or its commit records no operation, so the failed one before
+    /// it still allows "Give up". `PrPhasePanel` names that exit, not "Cancel task".
+    #[test]
+    fn a_push_refused_after_a_failed_publish_can_still_be_given_up() {
+        let fx = Fx::new("ci-refused-push");
+        let (state, task) = (&fx.state, fx.task.as_str());
+        let can_give_up = || {
+            let shown = block_on(task_pr_status_in(state, task));
+            shown.unwrap().can_give_up
+        };
+        let push = || {
+            let pushed = block_on(task_push_in(state, task, &fx.path_dirs));
+            pushed.unwrap_err().code
+        };
+        let row = fx.ready.store.task(&fx.task).unwrap().unwrap();
+        let tree = PathBuf::from(row.worktree_path.unwrap());
+        git_ok(&tree, &["commit", "-q", "--allow-empty", "-m", "by hand"]);
+        assert_eq!(push(), "untested_commit");
+        assert!(!can_give_up(), "nothing failed yet");
+
+        git_ok(&tree, &["reset", "-q", "--hard", "HEAD~1"]);
+        fx.pushed();
+        let mut broken = create_rule();
+        broken["exit"] = json!(1);
+        broken["stdout"] = json!("");
+        fx.script(json!([no_pr_rule(), broken, repo_rule()]));
+        assert_eq!(fx.create_pr().unwrap_err().code, "gh_failed");
+        git_ok(&tree, &["commit", "-q", "--allow-empty", "-m", "by hand"]);
+        assert_eq!(push(), "untested_commit");
+        assert!(can_give_up());
+        std::fs::write(tree.join("left.txt"), "x").unwrap();
+        assert_eq!(push(), "worktree_dirty");
+        assert!(can_give_up());
+        block_on(task_fail_pr_in(state, task)).unwrap();
+        assert_eq!(fx.state_now(), TaskState::Failed);
     }
 
     #[test]

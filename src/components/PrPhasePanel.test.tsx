@@ -16,7 +16,7 @@ import { PrPhasePanel } from './PrPhasePanel';
 import { notePrTasks, showsPrPanel, startPrCommand, type PrWorks } from './prWorks';
 import { LanguageProvider } from '../i18n/context';
 import type { Locale } from '../i18n/language';
-import { t } from '../i18n/messages';
+import { t, type MessageKey } from '../i18n/messages';
 import type { PrCiStatusView } from '../ipc/ci';
 import { RECONCILE_FINDINGS, TASK_STATES, type TaskState } from '../ipc/contract';
 import type { TaskView } from '../ipc/tasks';
@@ -250,6 +250,38 @@ describe('push', () => {
     expect(alertText()).toContain('contain sensitive files');
     expect(alertText()).toContain('.env');
     expect(alertText()).not.toContain('raw backend text');
+  });
+
+  it('a_fix_that_needs_the_agent_names_the_exit_that_is_there', async () => {
+    const cases = [
+      ['worktree_dirty', false, 'pr.noWayBack'], ['untested_commit', false, 'pr.noWayBack'], ['sensitive_files_in_range', false, 'pr.noWayBack'],
+      ['push_rejected', false, null], ['git_timeout', false, null],
+      ['worktree_dirty', true, 'pr.agentByGiveUp'], ['untested_commit', true, 'pr.agentByGiveUp'], ['sensitive_files_in_range', true, 'pr.agentByGiveUp'],
+      ['push_rejected', true, 'pr.agentByGiveUp'], ['git_timeout', true, null],
+    ] as const;
+    for (const locale of ['en-US', 'zh-TW'] as const) {
+      const l = (key: MessageKey) => t(locale, key);
+      for (const [code, can_give_up, exit] of cases) {
+        const name = `${locale} ${code} ${can_give_up}`;
+        status = { ...PR_VIEW, can_give_up };
+        handlers.task_push = () => { throw refusal(code, code === 'sensitive_files_in_range' ? publishFixture.errors.sensitive_range.data : undefined); };
+        works = new Map();
+        await show(task('running'), [], locale);
+        await show(task(), [], locale);
+        await click(button(l('pr.push')));
+        const said = (['pr.noWayBack', 'pr.agentByGiveUp'] as const).filter(key => alertText().includes(l(key)));
+        expect(said, name).toEqual(exit === null ? [] : [exit]);
+        expect(button(l('pr.giveUp')) !== undefined, name).toBe(can_give_up);
+        if (can_give_up) expect(alertText(), name).not.toContain(l('tasks.action.cancel'));
+      }
+      for (const label of ['pr.giveUp', 'tasks.action.retry'] as const) expect(l('pr.agentByGiveUp'), locale).toContain(l(label));
+    }
+  });
+
+  it('no_fix_sends_a_task_in_pr_back_to_its_agent', () => {
+    for (const locale of ['en-US', 'zh-TW'] as const) {
+      for (const code of ['worktree_dirty', 'untested_commit', 'sensitive_files_in_range'] as const) expect(t(locale, `publish.fix.${code}`), `${locale} ${code}`).not.toMatch(/agent|run the checks again|重新執行檢查/i);
+    }
   });
 
   it('a_problem_ends_with_the_state_it_was_refused_in', async () => {
@@ -493,8 +525,15 @@ describe('pull request and CI', () => {
     const green = ciView({ kind: 'success' });
     status = { ...green, actions: { ...green.actions, accept: { actor: 'user', available: false, reason: 'earlier_failure' } } };
     await storeChanged();
-    expect(text()).toContain('one failed earlier');
+    expect(text()).toContain('a CI check failed earlier');
     expect(text()).not.toContain('waits for your decision');
+    expect(steps()[2]).toBe('Needs you');
+    status = { ...green, actions: { ...green.actions, accept: { actor: 'user', available: false, reason: 'ci_pending' } } };
+    await storeChanged();
+    expect(steps()[2]).toBe('In progress');
+    status = green;
+    await storeChanged();
+    expect(steps()[2]).toBe('Needs you');
   });
 });
 

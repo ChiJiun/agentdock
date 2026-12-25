@@ -11,10 +11,10 @@ vi.mock('@tauri-apps/api/event', () => ({
 import { act } from 'react';
 import { notePrTasks } from './prWorks';
 import { catalogs, t } from '../i18n/messages';
-import type { CiCheckView, PrCiStatusView } from '../ipc/ci';
+import { ACTION_REASONS, type CiCheckView, type PrCiStatusView } from '../ipc/ci';
 import { CHECK_STATES } from '../ipc/contract';
 import { ID, deferred, prPanelHarness, prTask, refusal } from '../testing/prPanel';
-import { CI_CHECK, CI_STATUSES, PR_VIEW, PULL_REQUEST, PUSHED_SHA, ciView } from '../testing/prStatus';
+import { CI_CHECK, CI_STATUSES, GREEN_NOT_ACCEPTABLE, PR_VIEW, PULL_REQUEST, PUSHED_SHA, ciView } from '../testing/prStatus';
 
 const h = prPanelHarness(tauri);
 const GREEN = ciView({ kind: 'success' });
@@ -39,6 +39,48 @@ describe('accept', () => {
         await h.storeChanged();
         expect(h.button('Accept')!.disabled, `${status.kind} ${available}`).toBe(!available);
       }
+    }
+  });
+
+  it('a_green_status_that_cannot_be_accepted_says_why', async () => {
+    const en = catalogs['en-US'];
+    const reasons: string[] = [];
+    for (const view of GREEN_NOT_ACCEPTABLE) {
+      h.status = view;
+      await h.show(prTask('ci'));
+      await h.storeChanged();
+      expect(h.button('Accept')!.disabled).toBe(true);
+      expect(h.text()).toContain(en['ci.successOnly']);
+      expect(h.text()).not.toContain('waits for your decision');
+      const reason = view.actions.accept.reason!;
+      expect(h.text()).toContain(t('en-US', 'ci.accept.blocked', { reason: en[`ci.accept.${reason}` as keyof typeof en] }));
+      reasons.push(reason);
+    }
+    expect(reasons).toEqual(['ci_pending', 'earlier_failure']);
+    h.status = GREEN;
+    await h.storeChanged();
+    expect(h.text()).toContain('waits for your decision');
+    expect(h.text()).not.toContain('Accept is not available now');
+  });
+
+  it('every_reason_is_shown_and_none_before_github_was_read', async () => {
+    const seen = new Set<string>();
+    for (const reason of ACTION_REASONS) {
+      const view = ciView({ kind: 'pending' });
+      view.actions = { ...view.actions, accept: { actor: 'user', available: false, reason } };
+      h.status = view;
+      await h.show(prTask('ci'));
+      await h.storeChanged();
+      const line = [...h.panel()!.querySelectorAll('p')].map(p => p.textContent!).find(p => p.startsWith('Accept is not available now: '))!;
+      expect(line, reason).not.toMatch(/[{}]/);
+      seen.add(line);
+    }
+    // `publish_blocked` and `not_evaluated` belong to `publish`; the backend never gives them for an accept.
+    expect(seen.size).toBe(ACTION_REASONS.length - 2);
+    for (const ci_watch of ['none', 'starting'] as const) {
+      h.status = ciView({ kind: 'no_checks' }, { ci_watch });
+      await h.storeChanged();
+      expect(h.text()).not.toContain('Accept is not available now');
     }
   });
 

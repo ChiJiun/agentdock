@@ -3,7 +3,7 @@ import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
 import { taskFailPr, taskPrCheck, type OpenOperation, type PrCiStatusView, type PublishBlocker } from '../ipc/ci';
 import type { OperationKind } from '../ipc/contract';
-import { operationReconcile, publishFailureOf, taskPush } from '../ipc/publish';
+import { operationReconcile, publishFailureOf, taskPush, type PublishErrorCode } from '../ipc/publish';
 import type { TaskView } from '../ipc/tasks';
 import { ConfirmedCommand } from './ConfirmedCommand';
 import { PrCiSection } from './PrCiSection';
@@ -22,6 +22,13 @@ const SENDING_TEXT = {
   push: 'pr.sending.push', create: 'pr.sending.create', preview: 'pr.sending.preview', check: 'pr.sending.check', reconcile: 'pr.sending.check',
   accept: 'pr.sending.accept', send_back: 'pr.sending.sendBack', give_up: 'pr.sending.giveUp',
 } as const satisfies Record<NonNullable<PrWork['sending']>['kind'], MessageKey>;
+/** Their next step may need a new commit or new checks, which a task in `pr` cannot get. */
+const NEEDS_AGENT: readonly PublishErrorCode[] = ['worktree_dirty', 'untested_commit', 'sensitive_files_in_range'];
+/** The exit when the next step of a failed push needs the agent. After a failed operation "Give up" leads back to it; then cancelling would throw the task away. */
+function agentExit(code: PublishErrorCode, view: PrCiStatusView): MessageKey | null {
+  if (view.can_give_up) return NEEDS_AGENT.includes(code) || code === 'push_rejected' ? 'pr.agentByGiveUp' : null;
+  return NEEDS_AGENT.includes(code) ? 'pr.noWayBack' : null;
+}
 /** Their operation may wait for an approval; no other command does. */
 const sends = (sending: PrWork['sending']) => sending?.kind === 'push' || sending?.kind === 'create';
 const short = (sha: string) => sha.slice(0, 12);
@@ -33,7 +40,9 @@ function operationText(kind: OperationKind): 'push' | 'create' | 'other' {
 
 function stepStates(view: PrCiStatusView, sending: PrWork['sending']): StepState[] {
   if (view.phase.kind === 'ci') {
-    const waiting = view.ci_watch === 'none' || view.ci_watch === 'starting' || view.phase.status.kind === 'pending';
+    const { status } = view.phase;
+    const waiting = view.ci_watch === 'none' || view.ci_watch === 'starting' || status.kind === 'pending'
+      || (status.kind === 'success' && view.actions.accept.reason === 'ci_pending');
     return ['done', 'done', waiting ? 'busy' : 'now'];
   }
   const running = (kind: OperationKind) => view.open_operations.some(o => o.kind === kind && o.state === 'started');
@@ -193,6 +202,7 @@ function Panel({ task, works, onChanged }: PanelProps): ReactElement | null {
       : open !== undefined ? `pr.sending.${operationText(open.kind)}` as const
         : sending !== undefined ? SENDING_TEXT[sending.kind] : null;
   const failure = failed?.family === 'publish' ? publishFailureOf(failed.err) : undefined;
+  const exit = failure !== undefined && view !== null ? agentExit(failure.code, view) : null;
   return <section className="pr-phase-panel" aria-label={tr('pr.title')} tabIndex={-1} ref={root}>
     <h2>{tr('pr.title')}</h2>
     {unread !== null && <div role="alert">
@@ -232,6 +242,7 @@ function Panel({ task, works, onChanged }: PanelProps): ReactElement | null {
     {failed !== undefined && <div role="alert" tabIndex={-1} ref={alertEl}>
       <p>{problemText(tr, failed.err, failed.family)}</p>
       {failure !== undefined && <PublishDetails failure={failure}/>}
+      {exit !== null && <p>{tr(exit)}</p>}
     </div>}
   </section>;
 }

@@ -133,7 +133,6 @@ describe('FindingsPanel content', () => {
     expect(page.textContent).toContain(label);
     expect(page.textContent).not.toMatch(/approved|已核准|✓|✔|✅/i);
     expect(page.querySelector('svg, img')).toBeNull();
-    expect([...page.querySelectorAll('button')].some(b => /proceed|前進|建立 PR/i.test(b.textContent ?? ''))).toBe(false);
   });
 
   it('keeps "approved" and check marks out of every review message', () => {
@@ -165,6 +164,158 @@ describe('FindingsPanel content', () => {
     expect(page.textContent).toContain('the host said why');
     expect(page.textContent).not.toContain('No review yet');
     expect(button(page, 'Rerun review')!.disabled).toBe(code === 'no_tested_commit');
+  });
+});
+
+describe('proceed to PR', () => {
+  const PROCEED = 'Proceed to PR';
+  const GO = 'Go to the PR step';
+  const en = catalogs['en-US'];
+  const VERDICT: FindingsView = { ...EMPTY, verdict: MERGEABLE };
+  const withItems = task('review', { acceptance: { items: [
+    { item_id: 'a', description: 'first', status: 'pending' },
+    { item_id: 'b', description: 'second', status: 'passed' },
+    { item_id: 'c', description: 'third', status: 'failed' },
+  ] } as unknown as TaskView['acceptance'] });
+  const groups = (page: HTMLElement) => [...page.querySelectorAll('.accept-confirm')].map(g => document.getElementById(g.getAttribute('aria-labelledby')!)!.textContent);
+  const primary = (page: HTMLElement) => [...page.querySelectorAll('.primary-button')].map(b => b.textContent);
+
+  it('proceed_only_for_a_current_mergeable_verdict', async () => {
+    const views: Record<string, FindingsView> = { [task().task_id]: VERDICT };
+    backend(views);
+    const { page, rerender } = await render();
+    expect(button(page, PROCEED)!.disabled).toBe(false);
+    expect(primary(page)).toEqual([PROCEED]);
+    const without: FindingsView[] = [
+      EMPTY,
+      { ...EMPTY, verdict: { ...MERGEABLE, current: false } },
+      { ...EMPTY, verdict: BLOCKING },
+      { ...EMPTY, verdict: { ...MERGEABLE, verdict: 'unparseable', error: 'bad_json', suggestions: [] } },
+      { ...VERDICT, reviewer: RUNNING },
+      { ...VERDICT, reviewer: { ...RUNNING, close_failed: true } },
+    ];
+    for (const [n, view] of without.entries()) {
+      views[task().task_id] = view;
+      await storeChanged(n + 2);
+      expect(button(page, PROCEED), JSON.stringify(view)).toBeUndefined();
+      expect(primary(page)).toEqual(['Send back']);
+      expect(page.textContent).not.toContain(en['review.mergeableNext']);
+    }
+    views[task().task_id] = VERDICT;
+    await storeChanged(50);
+    expect(button(page, PROCEED)).toBeDefined();
+    await rerender(task('running'));
+    expect(button(page, PROCEED)).toBeUndefined();
+  });
+
+  it('proceed_sends_exactly_the_ticked_ids', async () => {
+    only(VERDICT);
+    const { page, onChanged, rerender } = await render(withItems);
+    await click(button(page, PROCEED));
+    expect(calls('review_proceed_to_pr')).toHaveLength(0);
+    expect(page.textContent).toContain(en['review.proceed.body']);
+    expect(page.textContent).toContain(en['review.proceed.unverified']);
+    expect(page.textContent).not.toContain(en['tasks.acceptWithoutPr.body']);
+    const boxes = [...page.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')];
+    expect(boxes.map(b => b.closest('label')!.textContent!.trim())).toEqual(['first', 'third']);
+    expect(document.activeElement).toBe(boxes[0]);
+    await click(boxes[0]);
+    expect(button(page, GO)!.disabled).toBe(true);
+    await click(boxes[1]);
+    // A newer checklist does not change what the user ticked.
+    await rerender({ ...withItems, acceptance: { items: [{ item_id: 'z', description: 'new', status: 'pending' }] } as unknown as TaskView['acceptance'] });
+    await click(button(page, GO));
+    expect(calls('review_proceed_to_pr')).toEqual([['review_proceed_to_pr', { taskId: task().task_id, acknowledgedIds: ['a', 'c'] }]]);
+    expect(calls('review_accept_without_pr')).toHaveLength(0);
+    expect(onChanged).toHaveBeenCalled();
+    expect(page.querySelector('[role="status"]')!.textContent).toContain(en['review.proceeded']);
+    expect(page.querySelector('.accept-confirm')).toBeNull();
+    expect(button(page, PROCEED)).toBeUndefined();
+    await rerender(task('pr'));
+    expect(page.querySelector('[role="status"]')!.textContent).toContain(en['review.proceeded']);
+  });
+
+  it('proceed_unverified_items_asks_again_with_its_own_text', async () => {
+    let refuse = true;
+    only(VERDICT, {
+      review_proceed_to_pr: () => {
+        if (!refuse) return undefined;
+        refuse = false;
+        return Promise.reject({ code: 'unverified_items', message: 'x', ids: ['b'] });
+      },
+    });
+    const { page } = await render(task('review', { ...withItems, acceptance: { items: [withItems.acceptance!.items[1]!] } as unknown as TaskView['acceptance'] }));
+    await click(button(page, PROCEED));
+    expect(page.querySelector('input[type="checkbox"]')).toBeNull();
+    await click(button(page, GO));
+    expect(alertText(page)).toBe(en['review.proceed.unverifiedChanged']);
+    const box = page.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    expect(box.closest('label')!.textContent).toContain('second');
+    expect(button(page, GO)!.disabled).toBe(true);
+    await click(box);
+    await click(button(page, GO));
+    expect(calls('review_proceed_to_pr').map(c => c[1].acknowledgedIds)).toEqual([[], ['b']]);
+  });
+
+  it('only_one_confirm_is_open', async () => {
+    only(VERDICT);
+    const { page } = await render();
+    await click(button(page, PROCEED));
+    expect(groups(page)).toEqual([PROCEED]);
+    expect(primary(page)).toEqual([GO]);
+    await click(button(page, 'Complete without PR'));
+    expect(groups(page)).toEqual(['Complete without PR']);
+    await click(button(page, PROCEED));
+    expect(groups(page)).toEqual([PROCEED]);
+  });
+
+  it('proceed_waits_for_the_findings_after_a_new_review_was_asked_for', async () => {
+    let answer: ((view: FindingsView) => void) | undefined;
+    tauri.invoke.mockImplementation(async (command: string) => {
+      if (command !== 'review_findings') return undefined;
+      return calls('review_rerun').length === 0 ? VERDICT : new Promise<FindingsView>(done => { answer = done; });
+    });
+    const { page } = await render();
+    await click(button(page, PROCEED));
+    await click(button(page, 'Rerun review'));
+    expect(calls('review_rerun')).toHaveLength(1);
+    expect(button(page, GO)!.disabled).toBe(true);
+    await click(button(page, 'Back'));
+    expect(button(page, PROCEED)!.disabled).toBe(true);
+    await act(async () => answer!(VERDICT));
+    expect(button(page, PROCEED)!.disabled).toBe(false);
+    expect(calls('review_proceed_to_pr')).toHaveLength(0);
+  });
+
+  it('an open confirm goes away with the verdict it was about', async () => {
+    const views: Record<string, FindingsView> = { [task().task_id]: VERDICT };
+    backend(views);
+    const { page } = await render();
+    await click(button(page, PROCEED));
+    views[task().task_id] = { ...VERDICT, reviewer: RUNNING };
+    await storeChanged(2);
+    expect(groups(page)).toEqual([]);
+    views[task().task_id] = VERDICT;
+    await storeChanged(3);
+    expect(groups(page)).toEqual([]);
+    expect(button(page, PROCEED)!.disabled).toBe(false);
+  });
+
+  it.each([
+    ['worktree_changed_after_checks', 'review.error.worktreeChangedPr'],
+    ['worktree_not_ready', 'review.error.worktreeNotReady'],
+    ['commit_already_pushed', 'tasks.error.commit_already_pushed'],
+    ['no_mergeable_verdict', 'tasks.error.no_mergeable_verdict'],
+    ['reviewer_running', 'tasks.error.reviewer_running'],
+  ] as const)('a refusal leaves the other ways out: %s', async (code, key) => {
+    only(VERDICT, { review_proceed_to_pr: () => Promise.reject({ code, message: 'x' }) });
+    const { page } = await render();
+    await type(page, 'please fix');
+    await click(button(page, PROCEED));
+    await click(button(page, GO));
+    expect(alertText(page)).toBe(en[key]);
+    expect(page.textContent).not.toContain(en['review.proceeded']);
+    for (const b of reviewButtons(page)) expect(b.disabled, b.textContent!).toBe(false);
   });
 });
 
@@ -474,9 +625,9 @@ describe('FindingsPanel wording by task state', () => {
   it('says from here on nothing about a PR step outside review or for a verdict that is not current', async () => {
     only({ ...EMPTY, verdict: MERGEABLE });
     const { page, rerender } = await render();
-    expect(page.textContent).toContain(catalogs['en-US']['review.noPrStep']);
+    expect(page.textContent).toContain(catalogs['en-US']['review.mergeableNext']);
     await rerender(task('running'));
-    expect(page.textContent).not.toContain(catalogs['en-US']['review.noPrStep']);
+    expect(page.textContent).not.toContain(catalogs['en-US']['review.mergeableNext']);
   });
 
   it('names the accept button the same way in every zh-TW text', () => {
@@ -662,7 +813,7 @@ describe('FindingsPanel P8-3b follow-up', () => {
     only({ ...EMPTY, verdict: { ...MERGEABLE, current: false } });
     const { page } = await render();
     expect(page.textContent).toContain(catalogs['en-US']['review.mergeable']);
-    expect(page.textContent).not.toContain(catalogs['en-US']['review.noPrStep']);
+    expect(page.textContent).not.toContain(catalogs['en-US']['review.mergeableNext']);
   });
 
   it.each(LOCALES)('says the shown result is the last recorded one while a new review runs (%s)', async locale => {
@@ -729,11 +880,11 @@ describe('FindingsPanel P8-3b follow-up', () => {
       return reads === 1 ? Promise.resolve({ ...EMPTY, verdict: MERGEABLE }) : new Promise(() => undefined);
     });
     const { page } = await render();
-    expect(page.textContent).toContain(catalogs['en-US']['review.noPrStep']);
+    expect(page.textContent).toContain(catalogs['en-US']['review.mergeableNext']);
     await type(page, 'please fix');
     await click(button(page, 'Send back'));
     expect(page.textContent).toContain(catalogs['en-US']['review.sendBack.done']);
-    expect(page.textContent).not.toContain(catalogs['en-US']['review.noPrStep']);
+    expect(page.textContent).not.toContain(catalogs['en-US']['review.mergeableNext']);
   });
 
   it.each(LOCALES)('the hint says the note is required and names findings only when they are sent (%s)', async locale => {

@@ -107,6 +107,90 @@
       "can_give_up": false,
       "ci_watch": "polling"
     },
+    "ci_green_not_recorded": {
+      "task_state": "ci",
+      "phase": {
+        "kind": "ci",
+        "status": {
+          "kind": "success"
+        },
+        "checks": [
+          {
+            "name": "CI / build",
+            "state": "running",
+            "exit_code": null,
+            "url": "https://github.com/o/r/actions/runs/1/job/2"
+          }
+        ]
+      },
+      "actions": {
+        "publish": {
+          "actor": "integration",
+          "available": false,
+          "reason": "wrong_state"
+        },
+        "repair": {
+          "actor": "orchestrator",
+          "available": false,
+          "reason": "wrong_state"
+        },
+        "accept": {
+          "actor": "user",
+          "available": false,
+          "reason": "ci_pending"
+        }
+      },
+      "pull_request": {
+        "number": 12,
+        "url": "https://github.com/o/r/pull/12"
+      },
+      "pushed_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "open_operations": [],
+      "can_give_up": false,
+      "ci_watch": "polling"
+    },
+    "ci_green_after_a_failure": {
+      "task_state": "ci",
+      "phase": {
+        "kind": "ci",
+        "status": {
+          "kind": "success"
+        },
+        "checks": [
+          {
+            "name": "CI / build",
+            "state": "failed",
+            "exit_code": null,
+            "url": "https://github.com/o/r/actions/runs/1/job/2"
+          }
+        ]
+      },
+      "actions": {
+        "publish": {
+          "actor": "integration",
+          "available": false,
+          "reason": "wrong_state"
+        },
+        "repair": {
+          "actor": "orchestrator",
+          "available": false,
+          "reason": "wrong_state"
+        },
+        "accept": {
+          "actor": "user",
+          "available": false,
+          "reason": "earlier_failure"
+        }
+      },
+      "pull_request": {
+        "number": 12,
+        "url": "https://github.com/o/r/pull/12"
+      },
+      "pushed_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "open_operations": [],
+      "can_give_up": false,
+      "ci_watch": "polling"
+    },
     "open_operations": {
       "task_state": "interrupted",
       "phase": {
