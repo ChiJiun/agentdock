@@ -1,6 +1,9 @@
 //! P8-4 §6 store-level tests of the `ci` phase. The task reaches `ci` by replaying the contract
 //! fixtures (each prefix ends at the state the test names), so no `gh` or git process runs.
 //! Every store is replayed into a fresh one at the end.
+//!
+//! The publish gate (`pr → ci`) runs in a `TaskService` over `common/pr_fx.rs`: a task taken to
+//! `pr` by events, and P7-3's fake `gh` (no real `gh`, no network, no token).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
@@ -8,6 +11,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use agentdock_core::payload::check::CheckFinishState;
 use agentdock_core::payload::common::{
@@ -16,18 +20,24 @@ use agentdock_core::payload::common::{
 use agentdock_core::payload::ApprovalRequestedPayload;
 use agentdock_core::{
     acp_permission_fingerprint, ActorKind, ApprovalId, ApprovalReturnState, ApprovalScope,
-    ApprovalSource, AuthorityId, CheckId, CheckState, EventBody, EventEnvelope, PolicyClass,
-    ProjectId, Redaction, SessionState, SessionTrigger, TaskId, TaskState, TaskTrigger, Timestamp,
+    ApprovalSource, AuthorityId, CheckId, CheckState, EventBody, EventEnvelope, OperationKind,
+    PolicyClass, ProjectId, Redaction, SessionState, SessionTrigger, TaskId, TaskState,
+    TaskTrigger, Timestamp,
 };
-use agentdock_integrations::github::read::{CiBucket, CiCheck, CiSnapshot, CiVerdict};
+use agentdock_integrations::github::read::{CiBucket, CiCheck, CiSnapshot, CiVerdict, PrState};
 use agentdock_orchestrator::tasks::{
     accept_event, accept_refusal, batch_for_ci_integration, ci_round, diff_ci_checks,
     execute_batch, known_ci_checks, project_phase, ActionReason, AppendBatch, AppendExecution,
     CiDecision, CiEventPlan, CiFlowState, CiIntegrationOutcome, CiObservation, CiStatus,
-    EventAppendContext, KnownCheck, PhaseInputs, PhaseOutcome, StayReason, StoreSink,
+    EventAppendContext, KnownCheck, PhaseInputs, PhaseOutcome, PublishBlocker, StayReason,
+    StoreSink,
 };
+use agentdock_orchestrator::{EffectOutcome, TaskError, TaskTestHooks, UserDecision};
 use agentdock_store::{OpenOptions, Store};
+use common::pr_fx::{held, pull, sha, PrFx, REPO};
+use common::task_fx::{git_ok, is_task_change, task_changes, tc};
 use common::{all_events, append_to, assert_replays, session_change, task_change, TempDir};
+use serde_json::json;
 
 const SHA: &str = "2222222222222222222222222222222222222222";
 /// 01: line 52 is T34, the task's first stay in `ci`, with no check yet.
@@ -494,4 +504,359 @@ fn a_failed_run_blocks_accept_after_a_green_rerun() {
         .to_string();
     assert!(refused.contains("CiChecksPassed"), "{refused}");
     assert_eq!(fx.state(), TaskState::Ci);
+}
+
+// ---- the publish gate (`pr → ci`) ---------------------------------------------------------------
+
+/// The file a [`held`] read of the pull request waits for.
+const ANSWER: &str = "answer-pull";
+const PULL_12: &str = "repos/o/r/pulls/12";
+
+type Gate = Result<Result<(), Vec<PublishBlocker>>, TaskError>;
+
+async fn gate(fx: &PrFx) -> Gate {
+    fx.svc().publish_gate(&fx.task).await
+}
+
+fn spawn_gate(fx: &PrFx) -> tokio::task::JoinHandle<Gate> {
+    let (svc, task) = (fx.svc().clone(), fx.task.clone());
+    tokio::spawn(async move { svc.publish_gate(&task).await })
+}
+
+fn head_seq(fx: &PrFx) -> u64 {
+    fx.store.head_seq(&AuthorityId::local()).unwrap()
+}
+
+/// Every `→ ci` of the task.
+fn t34s(fx: &PrFx) -> Vec<(String, String, String, String)> {
+    let mut changes = task_changes(&fx.task_events(&fx.task));
+    changes.retain(|c| c.1 == "ci");
+    changes
+}
+
+async fn kept_blockers(fx: &PrFx) -> Option<Vec<PublishBlocker>> {
+    fx.svc().publish_blockers(&fx.task).await.unwrap()
+}
+
+/// What keeps the gate closed. It wrote nothing, and the service keeps the answer for the view.
+async fn blocked(fx: &PrFx) -> Vec<PublishBlocker> {
+    let before = head_seq(fx);
+    let found = gate(fx).await.unwrap().unwrap_err();
+    assert_eq!(head_seq(fx), before, "a closed gate writes nothing");
+    assert_eq!(fx.state(), TaskState::Pr);
+    assert_eq!(kept_blockers(fx).await, Some(found.clone()));
+    found
+}
+
+fn open_at(head: &str) -> serde_json::Value {
+    pull(REPO, 12, PrState::Open, head)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gate_blocks_without_push() {
+    let fx = PrFx::new("gate-no-push").await;
+    assert_eq!(
+        blocked(&fx).await,
+        [PublishBlocker::NotPushedThisRound, PublishBlocker::NoPr]
+    );
+    fx.push_succeeds(&sha(1)).await;
+    assert_eq!(blocked(&fx).await, [PublishBlocker::NoPr]);
+    assert!(fx.gh_paths().is_empty(), "no recorded PR to ask GitHub for");
+    assert!(t34s(&fx).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gate_blocks_head_mismatch() {
+    let fx = PrFx::published("gate-head").await;
+    fx.script(vec![open_at(&sha(2))]);
+    let mismatch = PublishBlocker::PrHeadMismatch {
+        expected: sha(1),
+        found: sha(2),
+    };
+    assert_eq!(blocked(&fx).await, [mismatch]);
+    assert_eq!(fx.gh_paths(), [PULL_12]);
+    assert!(t34s(&fx).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gate_blocks_draft_and_closed() {
+    let fx = PrFx::published("gate-state").await;
+    for (state, blocker) in [
+        (PrState::Draft, PublishBlocker::PrIsDraft),
+        (PrState::Closed, PublishBlocker::PrNotOpen),
+        (PrState::Merged, PublishBlocker::PrNotOpen),
+    ] {
+        fx.script(vec![pull(REPO, 12, state, &sha(1))]);
+        assert_eq!(blocked(&fx).await, [blocker], "{state:?}");
+    }
+    // "Check again" once the pull request is ready for review.
+    fx.script(vec![open_at(&sha(1))]);
+    assert_eq!(gate(&fx).await.unwrap(), Ok(()));
+    assert_eq!(fx.state(), TaskState::Ci);
+    assert_eq!(kept_blockers(&fx).await, None, "nothing blocks any more");
+    assert_replays(&fx.store);
+}
+
+/// The pull request is asked for where it was recorded, and `origin` names another repository.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gate_blocks_other_repository() {
+    let fx = PrFx::published("gate-repo").await;
+    let other = "https://github.com/other/x.git";
+    git_ok(&fx.src, &["remote", "set-url", "origin", other]);
+    fx.script(vec![open_at(&sha(1))]);
+    assert_eq!(blocked(&fx).await, [PublishBlocker::PrOtherRepository]);
+    assert_eq!(fx.gh_paths(), [PULL_12]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gate_passes_writes_t34_as_integration() {
+    let fx = PrFx::published("gate-pass").await;
+    fx.script(vec![open_at(&sha(1))]);
+    let before = head_seq(&fx);
+    assert_eq!(gate(&fx).await.unwrap(), Ok(()));
+
+    assert_eq!(fx.state(), TaskState::Ci);
+    assert_eq!(t34s(&fx), [tc("pr", "ci", "pr_published", "integration")]);
+    assert_eq!(head_seq(&fx), before + 1, "T34 and nothing else");
+    assert!(is_task_change(fx.task_events(&fx.task).last().unwrap()));
+    let round = fx.store.transact(|tx| ci_round(tx, &fx.task)).unwrap();
+    assert!(round.is_some(), "a stay in ci began");
+    assert_eq!(kept_blockers(&fx).await, None);
+
+    let again = gate(&fx).await;
+    assert!(matches!(again, Err(TaskError::Transition(_))), "{again:?}");
+    assert_eq!(head_seq(&fx), before + 1);
+    assert_replays(&fx.store);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_round_needs_new_push() {
+    let fx = PrFx::published("gate-round").await;
+    fx.script(vec![open_at(&sha(1))]);
+    assert_eq!(gate(&fx).await.unwrap(), Ok(()));
+    fx.sent_back_to_pr();
+
+    // The pull request is still open at the commit of the first round.
+    assert_eq!(blocked(&fx).await, [PublishBlocker::NotPushedThisRound]);
+    assert_eq!(t34s(&fx).len(), 1);
+
+    // No second pull request: the new push moves the one that exists.
+    fx.push_succeeds(&sha(2)).await;
+    fx.script(vec![open_at(&sha(2))]);
+    assert_eq!(gate(&fx).await.unwrap(), Ok(()));
+    assert_eq!(t34s(&fx).len(), 2);
+    assert_replays(&fx.store);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gate_uses_the_latest_push_of_the_round() {
+    let fx = PrFx::published("gate-push-2").await;
+    fx.push_succeeds(&sha(2)).await;
+    fx.script(vec![open_at(&sha(1))]);
+    let mismatch = PublishBlocker::PrHeadMismatch {
+        expected: sha(2),
+        found: sha(1),
+    };
+    assert_eq!(blocked(&fx).await, [mismatch]);
+
+    fx.script(vec![open_at(&sha(2))]);
+    assert_eq!(gate(&fx).await.unwrap(), Ok(()));
+    assert_replays(&fx.store);
+}
+
+/// The first pull request was closed and the task recorded a new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gate_uses_the_latest_pull_request() {
+    let fx = PrFx::published("gate-pr-2").await;
+    fx.pr_created(34, "develop").await;
+    fx.script(vec![
+        pull(REPO, 12, PrState::Closed, &sha(1)),
+        pull(REPO, 34, PrState::Open, &sha(1)),
+    ]);
+    assert_eq!(gate(&fx).await.unwrap(), Ok(()));
+    assert_eq!(fx.gh_paths(), ["repos/o/r/pulls/34"]);
+    assert_replays(&fx.store);
+}
+
+/// GitHub is read without the task lock; what the read finds is void once the task left `pr`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gate_read_does_not_block_a_pause() {
+    let fx = PrFx::published("gate-pause").await;
+    fx.script(vec![held(open_at(&sha(1)), ANSWER)]);
+    let reading = spawn_gate(&fx);
+    fx.wait_gh_calls(1).await;
+
+    let pause = fx.svc().pause(&fx.task);
+    let paused = tokio::time::timeout(Duration::from_secs(60), pause).await;
+    fx.let_through(ANSWER);
+    paused.expect("the pause waited for the read").unwrap();
+
+    let late = reading.await.unwrap();
+    assert!(matches!(late, Err(TaskError::Transition(_))), "{late:?}");
+    assert_eq!(fx.state(), TaskState::Interrupted);
+    assert!(t34s(&fx).is_empty());
+
+    // An interrupted task is not asked about at all.
+    let (before, calls) = (head_seq(&fx), fx.gh_paths().len());
+    let refused = gate(&fx).await;
+    assert!(
+        matches!(refused, Err(TaskError::Transition(_))),
+        "{refused:?}"
+    );
+    assert_eq!((head_seq(&fx), fx.gh_paths().len()), (before, calls));
+    assert_replays(&fx.store);
+}
+
+/// The store alone would let T34 through here: a push of this round succeeded and a pull request
+/// exists. But GitHub was asked about the commit of the push before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gate_refuses_when_a_push_came_meanwhile() {
+    let fx = PrFx::published("gate-meanwhile").await;
+    fx.script(vec![held(open_at(&sha(1)), ANSWER)]);
+    let reading = spawn_gate(&fx);
+    fx.wait_gh_calls(1).await;
+    fx.push_succeeds(&sha(2)).await;
+    let before = head_seq(&fx);
+    fx.let_through(ANSWER);
+
+    let mismatch = PublishBlocker::PrHeadMismatch {
+        expected: sha(2),
+        found: sha(1),
+    };
+    assert_eq!(reading.await.unwrap().unwrap(), Err(vec![mismatch.clone()]));
+    assert_eq!(head_seq(&fx), before);
+    assert_eq!(fx.state(), TaskState::Pr);
+    assert_eq!(kept_blockers(&fx).await, Some(vec![mismatch]));
+
+    // Another pull request recorded meanwhile: the one that was read says nothing about it, so
+    // its head is not held against the new push either.
+    let second = "answer-pull-2";
+    fx.script(vec![held(open_at(&sha(2)), second)]);
+    let reading = spawn_gate(&fx);
+    fx.wait_gh_calls(2).await;
+    fx.push_succeeds(&sha(3)).await;
+    fx.pr_created(34, "develop").await;
+    let before = head_seq(&fx);
+    fx.let_through(second);
+    let late = reading.await.unwrap();
+    assert!(matches!(late, Err(TaskError::Transition(_))), "{late:?}");
+    assert_eq!(head_seq(&fx), before);
+    assert!(t34s(&fx).is_empty());
+    assert_replays(&fx.store);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gate_twice_at_once_writes_one_t34() {
+    let fx = PrFx::published("gate-twice").await;
+    fx.script(vec![held(open_at(&sha(1)), ANSWER)]);
+    let (a, b) = (spawn_gate(&fx), spawn_gate(&fx));
+    fx.wait_gh_calls(2).await;
+    fx.let_through(ANSWER);
+
+    let ends = [a.await.unwrap(), b.await.unwrap()];
+    let passed = ends.iter().filter(|r| matches!(r, Ok(Ok(())))).count();
+    let is_late = |r: &&Gate| matches!(r, Err(TaskError::Transition(_)));
+    let late = ends.iter().filter(is_late).count();
+    assert_eq!((passed, late), (1, 1), "{ends:?}");
+    assert_eq!(t34s(&fx).len(), 1);
+    assert_replays(&fx.store);
+}
+
+/// A recorded pull request that cannot be read is not "no pull request".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn github_unavailable_is_not_no_pr() {
+    let mut fx = PrFx::published("gate-down").await;
+    let mut down = open_at(&sha(1));
+    down["exit"] = json!(1);
+    down["stdout"] = json!("");
+    fx.script(vec![down]);
+    assert_eq!(blocked(&fx).await, [PublishBlocker::GitHubUnavailable]);
+    assert_eq!(fx.gh_paths(), [PULL_12]);
+
+    // No `gh` on this machine.
+    fx.fx.gh = None;
+    fx.fx.svc = Some(fx.fx.build(TaskTestHooks::default()));
+    assert_eq!(blocked(&fx).await, [PublishBlocker::GitHubUnavailable]);
+    assert_eq!(fx.gh_paths().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gate_names_an_operation_with_an_unknown_outcome() {
+    let fx = PrFx::published("gate-unknown").await;
+    let lost = fx.push_unknown(&sha(2)).await;
+    fx.script(vec![open_at(&sha(1))]);
+    let unreconciled = PublishBlocker::UnreconciledOperation {
+        operation_id: lost.as_str().to_owned(),
+    };
+    assert_eq!(blocked(&fx).await, [unreconciled]);
+}
+
+/// While the card of a push is open the task is `awaiting_approval`: no blocker list, no read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gate_is_refused_while_an_approval_is_open() {
+    let fx = PrFx::published("gate-card").await;
+    let done = EffectOutcome::Succeeded {
+        result: json!({ "remote_sha": sha(2) }),
+    };
+    let push = fx.start(OperationKind::GitPush, fx.push_target(&sha(2)), done);
+    fx.wait_task(&fx.task, TaskState::AwaitingApproval).await;
+    let before = head_seq(&fx);
+
+    let refused = gate(&fx).await;
+    assert!(
+        matches!(refused, Err(TaskError::Transition(_))),
+        "{refused:?}"
+    );
+    assert_eq!(head_seq(&fx), before);
+    assert!(fx.gh_paths().is_empty());
+    assert_eq!(kept_blockers(&fx).await, None);
+
+    fx.decide(UserDecision::Approve).await;
+    push.await.unwrap().unwrap();
+
+    // The card opens while GitHub is read: still a refusal, not the open operation as a blocker.
+    fx.script(vec![held(open_at(&sha(2)), ANSWER)]);
+    let reading = spawn_gate(&fx);
+    fx.wait_gh_calls(1).await;
+    let done = EffectOutcome::Succeeded {
+        result: json!({ "remote_sha": sha(3) }),
+    };
+    let push = fx.start(OperationKind::GitPush, fx.push_target(&sha(3)), done);
+    fx.wait_task(&fx.task, TaskState::AwaitingApproval).await;
+    let before = head_seq(&fx);
+    fx.let_through(ANSWER);
+    let late = reading.await.unwrap();
+    assert!(matches!(late, Err(TaskError::Transition(_))), "{late:?}");
+    assert_eq!(head_seq(&fx), before);
+    fx.decide(UserDecision::Approve).await;
+    push.await.unwrap().unwrap();
+    assert!(t34s(&fx).is_empty());
+    assert_replays(&fx.store);
+}
+
+/// What a gate found is shown for its PR round and by its process only; in every other case the
+/// gate counts as not evaluated, never as passed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blockers_are_kept_for_their_round_only() {
+    let fx = PrFx::published("gate-kept").await;
+    assert_eq!(kept_blockers(&fx).await, None, "not evaluated yet");
+    fx.script(vec![pull(REPO, 12, PrState::Draft, &sha(1))]);
+    assert_eq!(blocked(&fx).await, [PublishBlocker::PrIsDraft]);
+
+    // The store itself takes T34 here (it cannot see GitHub); then T38 and a new round.
+    fx.move_to(TaskState::Pr, TaskState::Ci, TaskTrigger::PrPublished);
+    fx.sent_back_to_pr();
+    assert_eq!(kept_blockers(&fx).await, None, "found in the round before");
+
+    let found = blocked(&fx).await;
+    assert_eq!(
+        found,
+        [
+            PublishBlocker::NotPushedThisRound,
+            PublishBlocker::PrIsDraft
+        ]
+    );
+    let restarted = fx.build(TaskTestHooks::default());
+    let kept = restarted.publish_blockers(&fx.task).await.unwrap();
+    assert_eq!(kept, None, "another process");
 }

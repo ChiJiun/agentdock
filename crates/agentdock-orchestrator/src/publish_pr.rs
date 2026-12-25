@@ -52,6 +52,7 @@ use crate::publish::{
     blocking, previous_attempt, EffectPoint, NotApplied, Previous, PublishError, PublishService,
     REMOTE,
 };
+use crate::tasks::pr_phase::PublishEvidence;
 
 /// GitHub's own limit of a pull request body, in characters; not above
 /// `redact::MAX_TEXT_CHARS`, so the redaction check never cuts a body that is allowed.
@@ -230,21 +231,115 @@ fn parse_recorded(url: &str) -> Option<(GitHubRepo, u64)> {
     Some((repo, number))
 }
 
+/// SQL: the PR URL the `pr_create` operation `o` recorded. `succeeded` carries it in its result,
+/// `reconciled{applied}` in its evidence.
+const URL_OF_O: &str = "(SELECT COALESCE(json_extract(e.envelope_json, '$.payload.result.url'), \
+     json_extract(e.envelope_json, '$.payload.evidence')) FROM events e \
+     WHERE e.task_id = o.task_id AND e.type IN ('operation.succeeded', 'operation.reconciled') \
+     AND json_extract(e.envelope_json, '$.payload.operation_id') = o.operation_id \
+     ORDER BY e.seq DESC LIMIT 1)";
+
 /// The URL of every PR this task created or found, whatever its base (`None`: none was recorded).
 fn recorded_urls(tx: &Tx<'_>, task: &TaskId) -> agentdock_store::Result<Vec<Option<String>>> {
-    let mut stmt = tx.sql().prepare(
-        "SELECT DISTINCT (SELECT COALESCE(json_extract(e.envelope_json, '$.payload.result.url'), \
-         json_extract(e.envelope_json, '$.payload.evidence')) FROM events e \
-         WHERE e.task_id = o.task_id AND e.type IN ('operation.succeeded', 'operation.reconciled') \
-         AND json_extract(e.envelope_json, '$.payload.operation_id') = o.operation_id \
-         ORDER BY e.seq DESC LIMIT 1) \
-         FROM operations o WHERE o.task_id = ?1 AND o.kind = 'pr_create' \
-         AND o.state IN ('succeeded', 'reconciled_applied')",
-    )?;
+    let mut stmt = tx.sql().prepare(&format!(
+        "SELECT DISTINCT {URL_OF_O} FROM operations o WHERE o.task_id = ?1 \
+         AND o.kind = 'pr_create' AND o.state IN ('succeeded', 'reconciled_applied')"
+    ))?;
     let urls = stmt
         .query_map([task.as_str()], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     Ok(urls)
+}
+
+/// What the store says about the task's PR round: what [`PublishService::publish_evidence`] read
+/// GitHub for. `TaskService::publish_gate` compares it again in the transaction that writes T34.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PublishBasis {
+    /// `tasks.pr_round_start_seq`.
+    pub(crate) round: Option<i64>,
+    /// The round's latest `git_push` that succeeded or was reconciled applied, with its
+    /// `expected_sha`.
+    pub(crate) push: Option<(OperationId, String)>,
+    /// The URL of the latest `pr_create`, of any round, that succeeded or was reconciled applied.
+    pub(crate) pr_url: Option<String>,
+    /// Every operation that is `recorded`, `started` or `outcome_unknown`, whatever its kind.
+    pub(crate) open: Vec<OperationId>,
+}
+
+impl PublishBasis {
+    /// `pr`: the PR `pr_url` names as GitHub reports it now; `None` with `github_unavailable`
+    /// when it could not be read.
+    pub(crate) fn evidence(
+        &self,
+        task_repo: GitHubRepo,
+        pr: Option<PrRef>,
+        github_unavailable: bool,
+    ) -> PublishEvidence {
+        PublishEvidence {
+            task_repo,
+            pushed_expected_sha: self.push.as_ref().map(|(_, sha)| sha.clone()),
+            pr,
+            unreconciled_operation_ids: self.open.iter().map(|o| o.as_str().to_owned()).collect(),
+            github_unavailable,
+        }
+    }
+}
+
+/// `tasks.pr_round_start_seq`: the `seq` of the task's latest T28. `None` also for no task.
+pub(crate) fn pr_round(tx: &Tx<'_>, task: &TaskId) -> agentdock_store::Result<Option<i64>> {
+    Ok(tx.sql().query_row(
+        "SELECT (SELECT pr_round_start_seq FROM tasks WHERE task_id = ?1)",
+        [task.as_str()],
+        |r| r.get(0),
+    )?)
+}
+
+fn operation_id(id: &str) -> agentdock_store::Result<OperationId> {
+    OperationId::parse(id).map_err(|e| agentdock_store::Error::Rejected(e.to_string()))
+}
+
+pub(crate) fn publish_basis(tx: &Tx<'_>, task: &TaskId) -> agentdock_store::Result<PublishBasis> {
+    let (sql, id) = (tx.sql(), [task.as_str()]);
+    // The same rows as `pushed_this_round`; a push without a readable commit is no evidence.
+    let mut stmt = sql.prepare(
+        "SELECT operation_id, json_extract(target_json, '$.expected_sha') FROM operations \
+         WHERE task_id = ?1 AND kind = 'git_push' AND state IN ('succeeded', 'reconciled_applied') \
+         AND recorded_seq > (SELECT pr_round_start_seq FROM tasks WHERE task_id = ?1) \
+         ORDER BY recorded_seq DESC LIMIT 1",
+    )?;
+    let push = stmt
+        .query_map(id, |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?
+        .next()
+        .transpose()?;
+    let push = match push {
+        Some((op, Some(sha))) => Some((operation_id(&op)?, sha)),
+        _ => None,
+    };
+    let mut stmt = sql.prepare(&format!(
+        "SELECT {URL_OF_O} FROM operations o WHERE o.task_id = ?1 AND o.kind = 'pr_create' \
+         AND o.state IN ('succeeded', 'reconciled_applied') ORDER BY o.recorded_seq DESC LIMIT 1"
+    ))?;
+    let pr_url = stmt
+        .query_map(id, |r| r.get::<_, Option<String>>(0))?
+        .next()
+        .transpose()?
+        .flatten();
+    let mut stmt = sql.prepare(
+        "SELECT operation_id FROM operations WHERE task_id = ?1 \
+         AND state IN ('recorded', 'started', 'outcome_unknown') ORDER BY recorded_seq, operation_id",
+    )?;
+    let open = stmt
+        .query_map(id, |r| r.get::<_, String>(0))?
+        .map(|op| operation_id(&op?))
+        .collect::<agentdock_store::Result<_>>()?;
+    Ok(PublishBasis {
+        round: pr_round(tx, task)?,
+        push,
+        pr_url,
+        open,
+    })
 }
 
 /// The github.com repository `origin` fetches from. The URL itself is never shown.
@@ -550,6 +645,40 @@ impl PublishService {
             state: now.ok().map(|pr| pr.state),
             reused_existing: true,
         })
+    }
+
+    /// The task's [`PublishBasis`] and what GitHub says now about the pull request it names, for
+    /// the task's `origin`. Reads only (store, git, `gh`), in any task state, and holds no lock:
+    /// the caller compares the basis again before it acts on the evidence. The PR is asked for in
+    /// the repository its URL was recorded with, so one that belongs elsewhere is seen as such.
+    /// Without a usable `gh`, GitHub counts as unavailable.
+    pub(crate) async fn publish_evidence(
+        &self,
+        task: &TaskId,
+    ) -> Result<(PublishBasis, PublishEvidence), PublishError> {
+        let row = self.row(task).await?;
+        let (_, wt) = self.worktree(&row).await?;
+        let task_repo = origin_repo(&self.git, &wt).await?;
+        let (store, id) = (Arc::clone(&self.store), task.clone());
+        let basis = blocking(move || Ok(store.transact(|tx| publish_basis(tx, &id))?)).await?;
+        let read = match basis.pr_url.as_deref() {
+            None => Ok(None),
+            Some(url) => {
+                let (repo, number) =
+                    parse_recorded(url).ok_or(PublishError::EarlierPrUnreadable)?;
+                match &self.github {
+                    Some(a) => pr_head(&a.gh, &wt, &repo, number, &a.host_env)
+                        .await
+                        .map(Some),
+                    None => Err(GhError::NotFound),
+                }
+            }
+        };
+        let evidence = match read {
+            Ok(pr) => basis.evidence(task_repo, pr, false),
+            Err(_) => basis.evidence(task_repo, None, true),
+        };
+        Ok((basis, evidence))
     }
 
     /// Everything `create_pr` checks before the Rule 5 gate; writes nothing.
