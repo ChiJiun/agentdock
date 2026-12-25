@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use agentdock_core::redact::Redactor;
 use agentdock_integrations::git::diff::{
@@ -30,8 +30,8 @@ const IDENT: &[&str] = &[
 ];
 
 static GIT_HOME: OnceLock<PathBuf> = OnceLock::new();
-/// Serializes the one test that writes the (process-wide) global git config.
-static GLOBAL_CONFIG: Mutex<()> = Mutex::new(());
+/// Tests with global git settings of their own ([`fixture_with_config`]).
+const OWN_CONFIG: [&str; 3] = ["quote-path", "external-diff", "diff-prefix"];
 
 /// Points every variable git uses to find the user's configuration at a private directory, once
 /// per test process, before the first git runs.
@@ -43,7 +43,9 @@ fn isolate_git_env() -> &'static Path {
             .unwrap()
             .keep();
         let global = home.join(".gitconfig");
-        std::fs::write(&global, "").unwrap();
+        let includes = OWN_CONFIG
+            .map(|name| format!("[includeIf \"gitdir:*{name}*/\"]\n\tpath = {name}.gitconfig\n"));
+        std::fs::write(&global, includes.concat()).unwrap();
         for key in ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "GNUPGHOME"] {
             std::env::set_var(key, &home);
         }
@@ -166,11 +168,23 @@ async fn discover(base: &Path) -> Git {
 
 /// `repo 倉庫` with `README.md` committed on `main` (no remote), unless `commit` is false.
 async fn fixture_with(commit: bool) -> Fx {
+    fixture_in("", commit).await
+}
+
+/// The fixture and a file its repository, and no other, reads as part of the global git config:
+/// git of a parallel test never opens the file while its test writes it.
+async fn fixture_with_config(name: &str) -> (Fx, PathBuf) {
+    assert!(OWN_CONFIG.contains(&name), "{name}");
+    let config = isolate_git_env().join(format!("{name}.gitconfig"));
+    (fixture_in(name, true).await, config)
+}
+
+async fn fixture_in(tag: &str, commit: bool) -> Fx {
     isolate_git_env();
     // Canonical temp base: the Windows runner's TEMP is an 8.3 short name.
     let tmp_base = dunce::canonicalize(std::env::temp_dir()).unwrap();
     let tmp = tempfile::Builder::new()
-        .prefix("agent dock 測試-")
+        .prefix(&format!("agent dock 測試-{tag}-"))
         .tempdir_in(tmp_base)
         .unwrap();
     let base = tmp.path().to_path_buf();
@@ -462,7 +476,7 @@ async fn binary_detected() {
 
 #[tokio::test]
 async fn path_with_spaces_cjk_and_newline_ok() {
-    let fx = fixture().await;
+    let (fx, config) = fixture_with_config("quote-path").await;
     fx.write("空白 檔案.txt", "1\n");
     // Quotes and tabs, which git quotes without `-z`, are not valid in Windows file names.
     #[cfg(unix)]
@@ -491,7 +505,8 @@ async fn path_with_spaces_cjk_and_newline_ok() {
         assert!(d.contains("+2"), "{d}");
     }
     // The section check matches git's quoting of the `diff --git` line both ways.
-    let _global = GlobalConfig::set("[core]\n\tquotePath = false\n");
+    std::fs::write(&config, "[core]\n\tquotePath = false\n").unwrap();
+    assert_eq!(fx.git(&["config", "core.quotePath"]), "false");
     let d = fx.diff(None, "空白 檔案.txt").await.unwrap();
     assert!(d.contains("+2"), "{d}");
 }
@@ -853,30 +868,9 @@ async fn diff_truncated_over_limit() {
     assert!(!d.truncated);
 }
 
-/// Writes `content` into the private global config for the duration of the guard.
-struct GlobalConfig<'a> {
-    path: PathBuf,
-    _lock: std::sync::MutexGuard<'a, ()>,
-}
-
-impl GlobalConfig<'_> {
-    fn set(content: &str) -> Self {
-        let lock = GLOBAL_CONFIG.lock().unwrap_or_else(|e| e.into_inner());
-        let path = isolate_git_env().join(".gitconfig");
-        std::fs::write(&path, content).unwrap();
-        Self { path, _lock: lock }
-    }
-}
-
-impl Drop for GlobalConfig<'_> {
-    fn drop(&mut self) {
-        let _ = std::fs::write(&self.path, "");
-    }
-}
-
 #[tokio::test]
 async fn external_diff_and_textconv_not_run() {
-    let fx = fixture().await;
+    let (fx, global) = fixture_with_config("external-diff").await;
     fx.write(".gitattributes", "*.txt diff=x\n");
     fx.write("t.txt", "1\n");
     fx.commit_all("attrs");
@@ -892,7 +886,7 @@ async fn external_diff_and_textconv_not_run() {
         cmd(&guarded).replace('"', "\\\"")
     );
     {
-        let _global = GlobalConfig::set(&config);
+        std::fs::write(&global, &config).unwrap();
         let set = fx.set(None).await;
         assert_eq!(paths(&set), ["t.txt"]);
         let d = fx.diff(None, "t.txt").await.unwrap();
@@ -903,7 +897,7 @@ async fn external_diff_and_textconv_not_run() {
 
         // Control: plain git with the same config runs the program.
         let control_config = config.replace(&fwd(&guarded), &fwd(&control));
-        std::fs::write(isolate_git_env().join(".gitconfig"), control_config).unwrap();
+        std::fs::write(&global, control_config).unwrap();
         let _ = run(&fx.repo, &["diff"]);
         assert!(
             control.exists(),
@@ -916,13 +910,15 @@ async fn external_diff_and_textconv_not_run() {
 /// `diff.noprefix` (global config, trusted) must not change it.
 #[tokio::test]
 async fn mnemonic_prefix_config_does_not_break_diff() {
-    let fx = fixture().await;
+    let (fx, global) = fixture_with_config("diff-prefix").await;
     fx.write("README.md", "changed\n");
     for config in [
         "[diff]\n\tmnemonicPrefix = true\n",
         "[diff]\n\tnoprefix = true\n",
     ] {
-        let _global = GlobalConfig::set(config);
+        std::fs::write(&global, config).unwrap();
+        let plain = fx.git(&["diff"]);
+        assert!(!plain.contains("--- a/"), "control: {config}: {plain}");
         let d = fx.diff(None, "README.md").await.unwrap();
         assert!(d.contains("+changed"), "{config}: {d}");
     }

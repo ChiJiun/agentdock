@@ -28,6 +28,9 @@ mod exe;
 
 const BRANCH: &str = "agentdock/task-0123456789ab";
 const HELPER_URL: &str = "https://agentdock.invalid/";
+/// In the test HOME, included by its global config only for repositories below a directory whose
+/// name contains this: git of a parallel test never opens the file while its test writes it.
+const SHOW_ROOT_OFF: &str = "show-root-off";
 
 // ---- isolated git configuration and the local remote helper ---------------------------------
 
@@ -48,18 +51,6 @@ fn remove_dir_retrying(dir: &Path) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while dir.exists() && std::fs::remove_dir_all(dir).is_err() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
-/// Replaces a config file that git processes of parallel tests may be reading: they see the old
-/// text or the new one, never a truncated file. Windows refuses while a reader holds it.
-fn replace_shared(file: &Path, text: &str) {
-    let new = file.with_extension("new");
-    std::fs::write(&new, text).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while let Err(e) = std::fs::rename(&new, file) {
-        assert!(Instant::now() < deadline, "{e}");
-        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -94,7 +85,8 @@ fn home() -> Arc<Home> {
             &global,
             format!(
                 "[user]\n\tname = t\n\temail = t@example.invalid\n[commit]\n\tgpgsign = false\n\
-                 [url \"agentdocktest::\"]\n\tinsteadOf = {HELPER_URL}\n"
+                 [url \"agentdocktest::\"]\n\tinsteadOf = {HELPER_URL}\n\
+                 [includeIf \"gitdir:*{SHOW_ROOT_OFF}*/\"]\n\tpath = {SHOW_ROOT_OFF}.gitconfig\n"
             ),
         )
         .unwrap();
@@ -166,16 +158,21 @@ struct Fx {
     bare: PathBuf,
     _dir: tempfile::TempDir,
     /// Last: dropped after the repositories.
-    _home: Arc<Home>,
+    home: Arc<Home>,
 }
 
 /// A repository with one commit on `main`, and `origin` = a fresh bare repository through the
 /// helper (reflog on, so a test can count ref updates).
 async fn fx() -> Fx {
+    fx_in("").await
+}
+
+/// [`fx`] below a directory whose name contains `tag`.
+async fn fx_in(tag: &str) -> Fx {
     static N: AtomicU32 = AtomicU32::new(0);
     let home = home();
     let dir = tempfile::Builder::new()
-        .prefix("agent dock 測試-")
+        .prefix(&format!("agent dock 測試-{tag}-"))
         .tempdir()
         .unwrap();
     let base = dunce::canonicalize(dir.path()).unwrap();
@@ -217,7 +214,7 @@ async fn fx() -> Fx {
         wt,
         bare,
         _dir: dir,
-        _home: home,
+        home,
     }
 }
 
@@ -641,13 +638,7 @@ async fn range_sensitive_files_ignores_replace_refs_and_grafts() {
 /// must not hide a `.env` committed there and deleted by the next commit.
 #[tokio::test]
 async fn range_sensitive_files_sees_root_commits_despite_show_root_false() {
-    struct Restore(PathBuf, String);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            replace_shared(&self.0, &self.1);
-        }
-    }
-    let f = fx().await;
+    let f = fx_in(SHOW_ROOT_OFF).await;
     let at = |r: &str| plain(&f.repo, &["rev-parse", r]);
     let base = at("HEAD");
     plain(&f.repo, &["checkout", "-q", "--orphan", "unrelated"]);
@@ -677,10 +668,8 @@ async fn range_sensitive_files_sees_root_commits_despite_show_root_false() {
         1,
         "precondition: a plain log lists the root's .env"
     );
-    let global = PathBuf::from(std::env::var_os("GIT_CONFIG_GLOBAL").unwrap());
-    let original = std::fs::read_to_string(&global).unwrap();
-    let _restore = Restore(global.clone(), original.clone());
-    replace_shared(&global, &format!("{original}[log]\n\tshowRoot = false\n"));
+    let included = f.home.dir.join(format!("{SHOW_ROOT_OFF}.gitconfig"));
+    std::fs::write(included, "[log]\n\tshowRoot = false\n").unwrap();
     assert_eq!(
         added_env(),
         0,
