@@ -145,12 +145,14 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   const commitGen = useRef(0);
   const selectedTaskId = useRef<string | null>(null);
   /** Mirrors of the modal state, read by callbacks that outlive the render they were made in (the Done button's summary read). */
-  const modals = useRef({ creating: false, adding: false, settings: false, commit: false });
+  const modals = useRef({ creating: false, adding: false, settings: false, commit: false, tier: false });
   const shell = useRef<HTMLDivElement>(null);
   const taskOpener = useRef<HTMLElement | null>(null);
   const newTaskButton = useRef<HTMLButtonElement>(null);
   const addProjectButton = useRef<HTMLButtonElement>(null);
   const [settingsOpen, setSettingsOpen] = useState<{ section?: string; projectId?: string } | null>(null);
+  /** The tier dialog the sidebar opens (`useTierUpgrade`); the sidebar owns it, the shell only knows that it is open. */
+  const [reviewingTier, setReviewingTier] = useState(false);
   const [envOpen, setEnvOpen] = useState(false);
   const [languageOpen, setLanguageOpen] = useState(false);
   const [monitorOpen, setMonitorOpen] = useState(false);
@@ -210,7 +212,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   const projectTasks = useMemo(() => tasks.filter(t => t.project_id === project?.project_id), [tasks, project]);
   const task = projectTasks.find(t => t.task_id === taskId) ?? null;
   selectedTaskId.current = task?.task_id ?? null;
-  modals.current = { creating: creatingTask !== null, adding: addingProject, settings: settingsOpen !== null, commit: commit !== null };
+  modals.current = { creating: creatingTask !== null, adding: addingProject, settings: settingsOpen !== null, commit: commit !== null, tier: reviewingTier };
   const failedTaskId = task?.state === 'failed' ? task.task_id : null;
   useEffect(() => {
     if (failedTaskId !== null) setOpenedFailed(old => old.has(failedTaskId) ? old : new Set(old).add(failedTaskId));
@@ -221,7 +223,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   }, [reviewTaskId]);
 
   /** Same rule as New task and the commit dialog: no second modal over the update confirm dialog. */
-  const openAddProject = () => { if (!isUpdateDialogOpen()) setAddingProject(true); };
+  const openAddProject = () => { if (!modals.current.tier && !isUpdateDialogOpen()) setAddingProject(true); };
   const selectProject = (id: string) => { storeProject(id); setStoredId(id); setTaskId(null); };
   const openSettings = (section?: string, projectId?: string) => {
     setMonitorOpen(false); setLanguageOpen(false); setEnvOpen(false);
@@ -232,7 +234,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   const closeMonitor = useCallback(() => { setMonitorOpen(false); bell.current?.focus(); }, []);
   const closeEnv = useCallback(() => setEnvOpen(false), []);
   const openCreateTask = () => {
-    if (creatingTask !== null || createInFlight.current || modals.current.commit || isUpdateDialogOpen()) return;
+    if (creatingTask !== null || createInFlight.current || modals.current.commit || modals.current.tier || isUpdateDialogOpen()) return;
     taskOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     dialogGen.current += 1;
     setCreatingTask(dialogGen.current);
@@ -262,19 +264,26 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
     setTaskId(id);
     refetch();
   };
+  const modalOpen = () => {
+    const open = modals.current;
+    return open.commit || open.creating || open.adding || open.settings || open.tier || commitInFlight.current || createInFlight.current || isUpdateDialogOpen();
+  };
+  const onReviewingTier = (open: boolean) => {
+    modals.current = { ...modals.current, tier: open };
+    setReviewingTier(open);
+  };
   /**
    * Called when the Done button's summary read finishes, possibly long after the click. It reads refs only (this
    * function is captured by that async callback): no other modal may be open or sending, and the task must still be
    * the selected one, otherwise nothing opens. A dialog that is already open is never mounted again.
    */
   const openCommit = (id: string) => {
-    const open = modals.current;
-    if (open.commit || open.creating || open.adding || open.settings || commitInFlight.current || createInFlight.current || isUpdateDialogOpen()) return;
+    if (modalOpen()) return;
     if (id !== selectedTaskId.current) return;
     commitOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     commitGen.current += 1;
     setCommit({ gen: commitGen.current, taskId: id });
-    modals.current = { ...open, commit: true };
+    modals.current = { ...modals.current, commit: true };
   };
   const closeCommit = (committed = false) => {
     if (commitInFlight.current && !committed) return;
@@ -328,11 +337,14 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
       newTaskRef={newTaskButton}
       addProjectRef={addProjectButton}
       onManageProjects={() => openSettings('projects')}
+      onProjectsChanged={refetch}
+      canReviewTier={() => !modalOpen()}
+      onReviewingTier={onReviewingTier}
       onOpenSettings={() => openSettings()}
       settingsRef={settingsButton}
     />
     <main className="main">
-      <UpdateBanner blocked={commit !== null || creatingTask !== null || addingProject}/>
+      <UpdateBanner blocked={commit !== null || creatingTask !== null || addingProject || reviewingTier}/>
       <header className="topbar">
         <div className="breadcrumbs"><FolderGit2 size={15}/><span>{project?.name ?? ''}</span>{task && <><ChevronRight size={13}/><strong>{task.title}</strong></>}</div>
         <div className="topbar-actions">
@@ -381,6 +393,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
       initialAdapterId={lastAdapter ?? undefined}
       onCreated={(id, createdIn, adapterId) => onCreated(creatingTask, id, createdIn, adapterId)}
       addProjectOpen={addingProject}
+      onProjectsChanged={refetch}
       onAddProject={openAddProject}
       onCancel={() => closeCreateTask()}
       onBusyChange={busy => { createInFlight.current = busy; }}

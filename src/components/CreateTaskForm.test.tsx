@@ -4,6 +4,7 @@ const tauri = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import tierFixture from '../../src-tauri/tests/fixtures/ipc/project_tier_view.json';
 import reportFixture from '../../src-tauri/tests/fixtures/ipc/adapter_report.json';
 import { CreateTaskForm, ERROR_TEXT_CODES, OBJECTIVE_MAX } from './CreateTaskForm';
 import { LanguageProvider } from '../i18n/context';
@@ -521,6 +522,41 @@ describe('CreateTaskForm', () => {
     await typeObjective(container, 'Go');
     await act(async () => { createButton(container!).click(); });
     expect(onBusyChange.mock.calls).toEqual([[true], [false]]);
+  });
+
+  it('shows the tier of the chosen project, and the design review hint only for tier 4', async () => {
+    const { page } = await render({ projects: [PROJECTS[0]!, { ...PROJECTS[1]!, policy_tier: 4 }] });
+    expect(page.querySelector('[data-tier-badge="1"]')).not.toBeNull();
+    expect(page.textContent).not.toContain('get a design review before merging');
+    await choose(select(page, 'project'), 'p2');
+    expect(page.querySelector('[data-tier-badge="4"]')!.textContent).toContain('get a design review before merging');
+  });
+
+  it('a stricter suggestion can be reviewed from here and does not block creating the task', async () => {
+    const inner = tauri.invoke.getMockImplementation()!;
+    tauri.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) =>
+      command === 'project_tier_assess' ? tierFixture.view : command === 'project_tier_set' ? 3 : inner(command, args));
+    const { page, onCancel, onCreated } = await render({ initialProjectId: 'p2' });
+    expect(tauri.invoke).toHaveBeenCalledWith('project_tier_assess', { projectId: 'p2' });
+    expect(page.querySelector('[data-tier-upgrade]')!.textContent).toContain('Beta repo looks like tier 3');
+    const press = (name: string) => act(async () => { [...page.querySelectorAll('button')].find(b => b.textContent === name)!.click(); });
+
+    await press('Review');
+    const tier = page.querySelector('[aria-labelledby="policy-tier-title"]')!;
+    expect(tier.closest('.create-task')).toBeNull();
+    await act(async () => { tier.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+    expect(page.querySelector('[aria-labelledby="policy-tier-title"]')).toBeNull();
+    expect(onCancel).not.toHaveBeenCalled();
+
+    await typeObjective(page, 'Go');
+    expect(createButton(page).disabled).toBe(false);
+    await press('Review');
+    await press('Save tier');
+    await act(async () => { await new Promise(r => setTimeout(r, 5)); });
+    expect(tauri.invoke).toHaveBeenCalledWith('project_tier_set', expect.objectContaining({ projectId: 'p2', tier: 3 }));
+    expect(document.activeElement).toBe(page.querySelector('textarea'));
+    await press('Create');
+    expect(onCreated).toHaveBeenCalledWith('task-new', 'p2', 'claude');
   });
 
   it('renders in zh-TW', async () => {

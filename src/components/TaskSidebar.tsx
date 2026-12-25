@@ -1,4 +1,4 @@
-import type { Ref } from 'react';
+import { useRef, type Ref } from 'react';
 import { FolderGit2, Layers3, Plus, Settings2 } from 'lucide-react';
 import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
@@ -6,6 +6,8 @@ import type { TaskState } from '../ipc/contract';
 import type { ProjectView } from '../ipc/projects';
 import type { TaskView } from '../ipc/tasks';
 import { TASK_GROUPS, groupTasks, type TaskGroup } from '../lib/groupTasks';
+import { PolicyTierBadge } from './PolicyTierBadge';
+import { useTierUpgrade } from './TierUpgradeNotice';
 
 /** A new `TaskState` without a text fails `npm run typecheck` here. */
 export const TASK_STATE_KEYS: Record<TaskState, MessageKey> = {
@@ -44,6 +46,12 @@ export interface TaskSidebarProps {
   onAddProject: () => void;
   onNewTask: () => void;
   onManageProjects: () => void;
+  /** A project's tier was recorded here: read the projects again. */
+  onProjectsChanged?: () => void;
+  /** False while another modal is open: "Review" then opens no tier dialog. */
+  canReviewTier?: () => boolean;
+  /** True while the tier dialog of this sidebar is open. */
+  onReviewingTier?: (open: boolean) => void;
   onOpenSettings: () => void;
   /** The shell returns focus here when Settings closes. */
   settingsRef?: Ref<HTMLButtonElement>;
@@ -59,6 +67,14 @@ export function TaskSidebar(props: TaskSidebarProps) {
   const groups = groupTasks(props.tasks, props.openedFailed);
   const status = props.projectsStatus ?? 'ready';
   const needsProject = status === 'ready' && props.projects.length === 0;
+  const activeProject = useRef<HTMLButtonElement>(null);
+  const tierUpgrade = useTierUpgrade({
+    project: props.projects.find(p => p.project_id === props.selectedProjectId),
+    onChanged: props.onProjectsChanged,
+    focusAfterSave: () => activeProject.current?.focus(),
+    canReview: props.canReviewTier,
+    onReviewingChange: props.onReviewingTier,
+  });
   return <aside className="sidebar task-sidebar">
     <div className="side-heading">
       <div className="product-logo"><Layers3 size={19}/></div>
@@ -69,13 +85,13 @@ export function TaskSidebar(props: TaskSidebarProps) {
         <button ref={props.addProjectRef} type="button" onClick={props.onAddProject} aria-label={tr('tasks.sidebar.addProject')} title={tr('tasks.sidebar.addProject')}><Plus size={14}/></button>
       </div>
       {props.projects.length === 0 && <div className="empty-sidebar">{tr(status === 'loading' ? 'tasks.shell.loading' : status === 'error' ? 'tasks.sidebar.loadFailed' : 'tasks.sidebar.noProjects')}</div>}
-      {props.projects.map(project => <button
-        key={project.project_id}
+      {props.projects.map(project => <div key={project.project_id} className="project-row"><button
+        ref={project.project_id === props.selectedProjectId ? activeProject : undefined}
         type="button"
         className={`project-item ${project.project_id === props.selectedProjectId ? 'project-active' : ''}`}
         aria-current={project.project_id === props.selectedProjectId ? 'page' : undefined}
         onClick={() => props.onSelectProject(project.project_id)}
-      ><FolderGit2 size={16}/><span>{project.name}</span></button>)}
+      ><FolderGit2 size={16}/><span>{project.name}</span></button><PolicyTierBadge tier={project.policy_tier} compact/></div>)}
       <button type="button" className="settings-link" onClick={props.onManageProjects}>{tr('tasks.sidebar.manage')}</button>
     </div>
     <div className="side-section session-section" role="group" aria-label={tr('tasks.sidebar.tasks')}>
@@ -84,6 +100,7 @@ export function TaskSidebar(props: TaskSidebarProps) {
         aria-describedby={needsProject ? 'new-task-needs-project' : undefined}
         onClick={props.onNewTask}><Plus size={14}/> {tr('tasks.sidebar.newTask')}</button>
       {needsProject && <span id="new-task-needs-project" className="visually-hidden">{tr('tasks.sidebar.newTaskNeedsProject')}</span>}
+      {tierUpgrade.notice}
       {TASK_GROUPS.map(group => <div key={group} data-task-group={group}>
         <div className="section-label"><span>{tr(GROUP_KEYS[group])}</span> <b>{groups[group].length}</b></div>
         {groups[group].map(task => <button
@@ -98,5 +115,6 @@ export function TaskSidebar(props: TaskSidebarProps) {
     <div className="sidebar-bottom">
       <button ref={props.settingsRef} className="settings-link" type="button" title={tr('nav.settings')} onClick={props.onOpenSettings}><Settings2 size={16}/> {tr('nav.settings')}</button>
     </div>
+    {tierUpgrade.dialog}
   </aside>;
 }
