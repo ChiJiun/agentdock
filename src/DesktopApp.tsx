@@ -2,6 +2,7 @@ import { Fragment, useCallback, useEffect, useMemo, useReducer, useRef, useState
 import { Bell, Bot, ChevronRight, FileDiff, FolderGit2, Globe2, MonitorCog, PanelRightClose, Plus } from 'lucide-react';
 import { AcceptanceChecklist } from './components/AcceptanceChecklist';
 import { AddProjectDialog } from './components/AddProjectDialog';
+import { AttentionInbox, inboxRows, rowCounts, type InboxRow } from './components/AttentionInbox';
 import { ChangesView } from './components/ChangesPanel';
 import { ChecksTab, failedCount, useChecksPolling } from './components/ChecksPanel';
 import { CommitDialog } from './components/CommitDialog';
@@ -9,9 +10,9 @@ import { CreateTaskForm } from './components/CreateTaskForm';
 import { EnvironmentPanel, useEnvironmentReport } from './components/EnvironmentPanel';
 import { FailedTaskNotice } from './components/FailedTaskNotice';
 import { FindingsPanel, forgetSends, type ReviewDrafts } from './components/FindingsPanel';
+import { InboxBadge, badgeLabel } from './components/InboxBadge';
 import { InterruptedTaskNotice } from './components/InterruptedTaskNotice';
 import { LanguageSettingsPanel } from './components/LanguageSettingsPanel';
-import { MonitorInbox } from './components/MonitorInbox';
 import { PrPhasePanel } from './components/PrPhasePanel';
 import { notePrTasks, showsPrPanel, type PrWorks } from './components/prWorks';
 import { SettingsView } from './components/SettingsView';
@@ -23,9 +24,11 @@ import { TaskActions } from './components/TaskActions';
 import { TaskDoneActions } from './components/TaskDoneActions';
 import { TaskSessionPane } from './components/TaskSessionPane';
 import { TranscriptView } from './components/TranscriptView';
+import { useAcknowledgeOpened, useInbox, type Shown } from './hooks/useInbox';
 import { useStoreChanges } from './hooks/useStoreChanges';
 import { LanguageProvider, useT } from './i18n/context';
 import { loadLanguageSettings, resolveUiLocale, saveLanguageSettings, type LanguageSettings } from './i18n/language';
+import { visibleItems } from './ipc/attention';
 import type { TaskState } from './ipc/contract';
 import { projectsList, type ProjectView } from './ipc/projects';
 import { tasksList, type TaskView } from './ipc/tasks';
@@ -36,8 +39,6 @@ export const SELECTED_PROJECT_KEY = 'agentdock.selectedProject.v1';
 export const LAST_ADAPTER_KEY = 'agentdock.lastAdapter.v1';
 /** One retry after a failed read (startup may not be finished); after that `useStoreChanges`' fallback tick is the only retry. */
 export const RETRY_MS = 1500;
-/** The bell has no source before P8-2 (`attention_list`); it never shows demo items. */
-const NO_DISMISSED: Set<string> = new Set();
 const DEFINABLE: readonly TaskState[] = ['queued', 'preparing', 'running'];
 
 function storedProject(): string | null {
@@ -156,6 +157,12 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   const [envOpen, setEnvOpen] = useState(false);
   const [languageOpen, setLanguageOpen] = useState(false);
   const [monitorOpen, setMonitorOpen] = useState(false);
+  const inbox = useInbox(version, reload);
+  const [shown, setShown] = useState<Shown | null>(null);
+  /** The inbox row pressed last, until another task or project is chosen. */
+  const [opened, setOpened] = useState<{ sessionId: string } | null>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const focusHeading = useRef(false);
   const [showInspector, setShowInspector] = useState(true);
   const [findingsAsk, askFindings] = useReducer((n: number) => n + 1, 0);
   const reviewDrafts = useRef<ReviewDrafts>(new Map());
@@ -222,9 +229,30 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
     if (reviewTaskId !== null) setShowInspector(true);
   }, [reviewTaskId]);
 
+  const rows = useMemo(() => inbox.view === null || !loaded ? null : inboxRows(visibleItems(inbox.view.items, shown?.sessionId ?? undefined), tasks, projects),
+    [inbox.view, loaded, shown?.sessionId, tasks, projects]);
+  const inboxCounts = rows && rowCounts(rows);
+  useAcknowledgeOpened({
+    inbox, task, shown,
+    covered: settingsOpen !== null || creatingTask !== null || addingProject || commit !== null || reviewingTier || isUpdateDialogOpen(),
+  });
+  const openFromInbox = ({ item, task: chosen }: InboxRow) => {
+    setMonitorOpen(false);
+    if (chosen.project_id !== project?.project_id) selectProject(chosen.project_id);
+    selectTask(chosen.task_id);
+    if (item.session_id !== undefined) setOpened({ sessionId: item.session_id });
+    focusHeading.current = true;
+  };
+  useEffect(() => {
+    if (!focusHeading.current) return;
+    focusHeading.current = false;
+    heading.current?.focus();
+  });
+
   /** Same rule as New task and the commit dialog: no second modal over the update confirm dialog. */
   const openAddProject = () => { if (!modals.current.tier && !isUpdateDialogOpen()) setAddingProject(true); };
-  const selectProject = (id: string) => { storeProject(id); setStoredId(id); setTaskId(null); };
+  const selectProject = (id: string) => { storeProject(id); setStoredId(id); selectTask(null); };
+  const selectTask = (id: string | null) => { setTaskId(id); setOpened(null); };
   const openSettings = (section?: string, projectId?: string) => {
     setMonitorOpen(false); setLanguageOpen(false); setEnvOpen(false);
     setSettingsOpen({ section, projectId });
@@ -331,7 +359,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
       selectedTaskId={task?.task_id ?? null}
       openedFailed={openedFailed}
       onSelectProject={selectProject}
-      onSelectTask={setTaskId}
+      onSelectTask={selectTask}
       onAddProject={openAddProject}
       onNewTask={openCreateTask}
       newTaskRef={newTaskButton}
@@ -350,7 +378,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
         <div className="topbar-actions">
           <div className="language-anchor"><button ref={langButton} className="language-toggle" onClick={() => { setMonitorOpen(false); setEnvOpen(false); setLanguageOpen(v => !v); }} aria-label={tr('header.language')} title={tr('header.language')} aria-expanded={languageOpen}><Globe2 size={14}/><span>{uiLocale === 'zh-TW' ? '繁中' : 'EN'}</span></button>{languageOpen && <LanguageSettingsPanel settings={settings} onChange={onSettings} projectId={project?.project_id ?? ''} onClose={closeLanguage}/>}</div>
           <div className="language-anchor"><button className="icon-button" onClick={() => { setMonitorOpen(false); setLanguageOpen(false); setEnvOpen(v => !v); }} aria-label={tr('env.open')} title={tr('env.open')} aria-expanded={envOpen}><MonitorCog size={16}/></button>{envOpen && <EnvironmentPanel report={env.report} loading={env.loading} error={env.error} onRefresh={env.refresh} onClose={closeEnv}/>}</div>
-          <div className="monitor-anchor"><button ref={bell} className={`icon-button monitor-bell ${monitorOpen ? 'monitor-bell-active' : ''}`} aria-label={tr('header.notifications', { count: 0 })} title={tr('monitor.heading')} aria-expanded={monitorOpen} onClick={() => { setLanguageOpen(false); setEnvOpen(false); setMonitorOpen(v => !v); }}><Bell size={17}/></button>{monitorOpen && <MonitorInbox live items={[]} dismissed={NO_DISMISSED} onDismiss={() => undefined} onSelect={() => undefined} onClose={closeMonitor}/>}</div>
+          <div className="monitor-anchor"><button ref={bell} className={`icon-button monitor-bell ${monitorOpen ? 'monitor-bell-active' : ''}`} aria-label={badgeLabel(tr, inboxCounts)} title={tr('inbox.heading')} aria-expanded={monitorOpen} onClick={() => { setLanguageOpen(false); setEnvOpen(false); setMonitorOpen(v => !v); }}><Bell size={17}/>{inboxCounts && <InboxBadge counts={inboxCounts}/>}</button>{monitorOpen && <AttentionInbox rows={rows} failed={inbox.failed} onSelect={openFromInbox} onClose={closeMonitor}/>}</div>
           <button className="icon-button" onClick={() => setShowInspector(v => !v)} title={tr('header.details')} aria-label={tr('header.details')}><FileDiff size={17}/></button>
         </div>
       </header>
@@ -358,7 +386,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
       {task !== null ? <section className="session-content">
         <div className="session-title-row"><div>
           <div className="eyebrow"><span className="eyebrow-marker"/>{project?.name}</div>
-          <h1>{task.title}</h1>
+          <h1 ref={heading} tabIndex={-1}>{task.title}</h1>
           <div className="session-summary"><span className="status"><span className="visually-hidden">{tr('tasks.shell.statusLabel')}</span>{tr(TASK_STATE_KEYS[task.state])}</span></div>
         </div>
           {task.state === 'review' && <button type="button" className="secondary-button" onClick={() => { setShowInspector(true); askFindings(); }}>{tr('review.showResults')}</button>}
@@ -369,7 +397,8 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
           <InterruptedTaskNotice task={task} onChanged={refetch} onOpenSettings={section => openSettings(section, task.project_id)}/>
           <TaskDoneActions task={task} onChanged={refetch} onNeedCommit={openCommit} isSelected={id => id === selectedTaskId.current}/>
           {showsPrPanel(prWorks.current, task) && <PrPhasePanel task={task} works={prWorks.current} onChanged={refetch}/>}
-          <TaskSessionPane task={task} report={env.report} onChanged={refetch} transcript={s => s && <TranscriptView key={s.session_id} sessionId={s.session_id}/>}/>
+          <TaskSessionPane task={task} report={env.report} onChanged={refetch} open={opened} onEmpty={empty => setShown(empty ? { taskId: task.task_id, sessionId: null, ended: false } : null)}
+            transcript={s => s && <TranscriptView key={s.session_id} sessionId={s.session_id} onRendered={r => setShown(r && { taskId: task.task_id, ...r })}/>}/>
         </Fragment>
       </section> : <section className="empty-main">
         <Bot size={32}/>

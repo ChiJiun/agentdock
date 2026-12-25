@@ -1374,6 +1374,80 @@ async fn reconcile_push_after_origin_changed_is_undeterminable() {
     }
 }
 
+/// The user deletes worktrees by hand. After a cancel nothing but the lookup can settle the operation,
+/// so it must not fail for ever; before it, the folder has to come back.
+#[tokio::test(flavor = "multi_thread")]
+async fn reconcile_push_of_a_cancelled_task_without_its_worktree_is_undeterminable() {
+    let mut fx = Fx::new("reconcile cancelled").await;
+    fx.advance_to_pr().await;
+    let svc = fx
+        .service()
+        .with_push_timeout_for_tests(Duration::from_millis(1));
+    let r = fx.approved_push(svc).await;
+    assert!(
+        matches!(r, Err(PublishError::Guard(GuardError::OutcomeUnknown))),
+        "{r:?}"
+    );
+    let op = fx.ops().pop().unwrap().id;
+    let away = fx.base.join("moved away");
+    std::fs::rename(&fx.plan.path, &away).unwrap();
+    let r = fx.service().reconcile(&op).await;
+    assert!(matches!(r, Err(PublishError::WorktreeNotReady)), "{r:?}");
+    std::fs::rename(&away, &fx.plan.path).unwrap();
+    fx.append(
+        ActorKind::User,
+        EventBody::TaskStateChanged(task_change(
+            TaskState::Pr,
+            TaskState::Cancelled,
+            TaskTrigger::UserCancel,
+        )),
+    );
+    // Not usable for another reason, with the folder still there: the user can repair that.
+    let unknown_project = PublishService::new(
+        fx.store.clone(),
+        fx.approvals.clone(),
+        fx.mgr.clone(),
+        fx.git.clone(),
+        fx.redactor.clone(),
+        Arc::new(|_| None),
+    );
+    let r = unknown_project.reconcile(&op).await;
+    assert!(matches!(r, Err(PublishError::WorktreeNotReady)), "{r:?}");
+    std::fs::rename(&fx.plan.path, &away).unwrap();
+    let got = fx.service().reconcile(&op).await.unwrap();
+    assert_eq!(got.finding, ReconcileFinding::Undeterminable);
+    assert!(got.evidence.contains("does not exist"), "{}", got.evidence);
+    assert_eq!(
+        fx.ops().pop().unwrap().state,
+        OperationState::ReconciledUndeterminable
+    );
+    assert_replays(&fx.store);
+}
+
+/// With its worktree, a cancelled task is looked up like any other.
+#[tokio::test(flavor = "multi_thread")]
+async fn reconcile_push_of_a_cancelled_task_reads_the_remote() {
+    let mut fx = Fx::new("reconcile cancelled remote").await;
+    fx.advance_to_pr().await;
+    let svc = fx
+        .service()
+        .with_push_timeout_for_tests(Duration::from_millis(1));
+    assert!(fx.approved_push(svc).await.is_err());
+    fx.append(
+        ActorKind::User,
+        EventBody::TaskStateChanged(task_change(
+            TaskState::Pr,
+            TaskState::Cancelled,
+            TaskTrigger::UserCancel,
+        )),
+    );
+    let op = fx.ops().pop().unwrap().id;
+    let got = fx.service().reconcile(&op).await.unwrap();
+    assert_eq!(got.finding, ReconcileFinding::NotApplied);
+    assert_eq!(fx.bare_ref(), None, "never pushed again");
+    assert_replays(&fx.store);
+}
+
 /// Review #283: the refusal of the remote reaches the caller as what it is, not as a text.
 #[tokio::test(flavor = "multi_thread")]
 async fn push_the_remote_refuses_says_so() {

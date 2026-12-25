@@ -113,9 +113,11 @@ const ItemView = memo(function ItemView({ item, planSeq }: { item: TranscriptIte
 
 /**
  * The conversation of one session, newest at the bottom. `sessionId` is the only input; a result
- * that belongs to an earlier `sessionId` is dropped (`Run.alive`).
+ * that belongs to an earlier `sessionId` is dropped (`Run.alive`). `onRendered` gets what is on
+ * screen: null until the first page is rendered and after unmounting; `ended`: the end of the
+ * session is part of it.
  */
-export function TranscriptView({ sessionId }: { sessionId: string }) {
+export function TranscriptView({ sessionId, onRendered }: { sessionId: string; onRendered?: (shown: { sessionId: string; ended: boolean } | null) => void }) {
   const tr = useT();
   const { version } = useStoreChanges();
   const [state, setState] = useState<TranscriptState | null>(null);
@@ -265,6 +267,16 @@ export function TranscriptView({ sessionId }: { sessionId: string }) {
     focusAfterEarlier.current = false;
     if (!earlierButton.current) box.current?.focus();
   }, [state, loadingEarlier]);
+
+  const rendered = state !== null;
+  const ended = state?.items.some(i => i.kind === 'notice' && (i.code === 'session_closed' || i.code === 'session_failed')) ?? false;
+  const report = useRef(onRendered);
+  report.current = onRendered;
+  useEffect(() => {
+    if (!rendered) return;
+    report.current?.({ sessionId, ended });
+    return () => report.current?.(null);
+  }, [sessionId, rendered, ended]);
 
   const planSeq = state ? latestPlanSeq(state.items) : undefined;
   return <section className="transcript">

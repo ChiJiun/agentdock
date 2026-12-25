@@ -41,7 +41,7 @@ function inPrPart(task: TaskView): boolean | undefined {
   switch (task.state) {
     case 'pr': case 'ci': return true;
     case 'interrupted': return task.interruption?.phase === 'pr' || task.interruption?.phase === 'ci';
-    case 'awaiting_approval': case 'failed': case 'completed': return undefined;
+    case 'awaiting_approval': case 'failed': case 'completed': case 'cancelled': return undefined;
     default: return false;
   }
 }
@@ -72,10 +72,11 @@ export function notePrTasks(works: PrWorks, tasks: readonly TaskView[]): void {
 
 /**
  * Only then is `task_pr_status` read: every other task has nothing to show and must not depend on that command. A completed
- * task is always asked, because only the answer tells whether it has a pull request.
+ * or cancelled task is always asked, because only the answer tells whether it has a pull request, or an operation with an
+ * unknown outcome that keeps it in the inbox until the user checks it.
  */
 export function showsPrPanel(works: PrWorks, task: TaskView): boolean {
-  return task.state === 'completed' || (inPrPart(task) !== false && works.has(task.task_id));
+  return task.state === 'completed' || task.state === 'cancelled' || (inPrPart(task) !== false && works.has(task.task_id));
 }
 
 /** Starts `action` unless a command of this task runs. The outcome is written even when no panel is mounted any more. */

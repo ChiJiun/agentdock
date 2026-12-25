@@ -123,6 +123,8 @@ function Panel({ task, works, onChanged }: PanelProps): ReactElement | null {
 
   const start = (button: HTMLElement, command: Parameters<typeof startPrCommand>[2], action: () => Promise<PrOutcome | undefined>) => {
     pressed.current = button;
+    // After a restart a cancelled task is not in `works` yet.
+    if (!works.has(id)) works.set(id, { state: task.state });
     startPrCommand(works, id, command, action, onChanged);
     redraw();
     // An approval may take minutes: the focus must not wait on `body` when the button is gone meanwhile.
@@ -138,7 +140,8 @@ function Panel({ task, works, onChanged }: PanelProps): ReactElement | null {
   const reconcile = (button: HTMLElement, op: OpenOperation) => start(button, { kind: 'reconcile', family: 'publish' },
     async () => ({ kind: 'reconciled', ...await operationReconcile(id, op.operation_id) }));
 
-  const left = task.state === 'interrupted' || task.state === 'failed';
+  const cancelled = task.state === 'cancelled';
+  const left = task.state === 'interrupted' || task.state === 'failed' || cancelled;
   const awaiting = task.state === 'awaiting_approval';
   const completed = task.state === 'completed';
   const phase = view?.phase.kind;
@@ -147,7 +150,9 @@ function Panel({ task, works, onChanged }: PanelProps): ReactElement | null {
   const open = ops.find(o => o.state !== 'outcome_unknown');
   const failed = outcome?.kind === 'failed' ? outcome : undefined;
   const finding = outcome?.kind === 'reconciled' ? outcome : undefined;
-  const quiet = unknown.length === 0 && failed === undefined && finding === undefined && sending === undefined && unread === null;
+  // A cancelled task needs the user only for an unknown outcome: how its last push or pull request ended is no news.
+  const settled = cancelled ? sending?.kind !== 'reconcile' : failed === undefined && sending === undefined;
+  const quiet = unknown.length === 0 && finding === undefined && settled && unread === null;
   const done = phase === 'completed' ? view?.pull_request ?? null : null;
   // Not known to have had a pull request: neither a wait nor a failed read is worth showing then.
   if (completed && done === null && (work === undefined || phase === 'completed')) return null;
@@ -217,7 +222,7 @@ function Panel({ task, works, onChanged }: PanelProps): ReactElement | null {
     <div role="status">
       {(view === null || (completed && done === null)) && unread === null && sending === undefined && <p>{tr('pr.loading')}</p>}
       {progress !== null && <p>{tr(progress)}</p>}
-      {finding !== undefined && <p>{tr(`pr.finding.${finding.finding}`)}</p>}
+      {finding !== undefined && <p>{tr(cancelled && finding.finding !== 'applied' ? `pr.finding.cancelled.${finding.finding}` : `pr.finding.${finding.finding}`)}</p>}
       {outcome?.kind === 'created' && <p>{tr(outcome.reused ? 'pr.reused' : 'pr.created')} {tr('pr.createdState', { state: tr(`pr.state.${outcome.state ?? 'unread'}`) })}</p>}
       {finding?.finding === 'undeterminable' && <p className="pr-evidence">{finding.evidence}</p>}
     </div>
@@ -228,7 +233,7 @@ function Panel({ task, works, onChanged }: PanelProps): ReactElement | null {
           <button type="button" className="primary-button" aria-describedby={`${uid}-${op.operation_id}`} disabled={blocked} onClick={e => reconcile(e.currentTarget, op)}>{tr('pr.check')}</button>
         </li>)}
       </ul>
-      {left && <p>{tr(task.state === 'failed' ? 'pr.unknown.beforeRetry' : 'pr.unknown.beforeResume')}</p>}
+      {left && !cancelled && <p>{tr(task.state === 'failed' ? 'pr.unknown.beforeRetry' : 'pr.unknown.beforeResume')}</p>}
     </> : view !== null && !left && !completed && !awaiting && open === undefined && !sends(sending) && <>
       {step(view)}
       {phase === 'pr' && view.can_give_up && <ConfirmedCommand label={tr('pr.giveUp')} body={tr('pr.giveUp.body')} confirm={tr('pr.giveUp.confirm')} disabled={blocked}
@@ -248,9 +253,9 @@ function Panel({ task, works, onChanged }: PanelProps): ReactElement | null {
 }
 
 /**
- * Push, pull request and CI of the selected task (P8-4 step 5), and the pull request of a completed one. Mounted only
- * while `showsPrPanel`, between the task header and the conversation; it stays mounted during `awaiting_approval`, where a
- * push waits for the approval card below.
+ * Push, pull request and CI of the selected task (P8-4 step 5), the pull request of a completed one, and the operations of
+ * a cancelled one whose outcome is unknown. Mounted only while `showsPrPanel`, between the task header and the
+ * conversation; it stays mounted during `awaiting_approval`, where a push waits for the approval card below.
  */
 export function PrPhasePanel(props: PanelProps) {
   return <Panel key={props.task.task_id} {...props}/>;

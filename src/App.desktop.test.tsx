@@ -81,6 +81,7 @@ import { DEFAULT_SETTINGS, saveLanguageSettings } from './i18n/language';
 import { t } from './i18n/messages';
 import { LAST_ADAPTER_KEY, RETRY_MS, SELECTED_PROJECT_KEY } from './DesktopApp';
 import { TASK_STATES } from './ipc/contract';
+import type { AttentionItem } from './ipc/attention';
 import type { PrCiStatusView } from './ipc/ci';
 import type { ProjectView } from './ipc/projects';
 import type { TaskView } from './ipc/tasks';
@@ -97,6 +98,7 @@ const task = (id: string, projectId: string, state: TaskView['state'], title = i
   ({ task_id: id, project_id: projectId, title, state, interruption: null, acceptance: null, attention_reason: null });
 
 let data: { projects: ProjectView[]; tasks: TaskView[] };
+let attention: AttentionItem[];
 let createTask: (args: Record<string, unknown>) => unknown;
 let sessionsOf: Record<string, unknown[]>;
 let root: Root | undefined;
@@ -112,6 +114,8 @@ async function render(strict = false) {
   await flush();
   return container;
 }
+const EMPTY_BELL = 'Inbox: nothing needs you, 0 running in background';
+const INBOX = '[role="dialog"][aria-label="Inbox"]';
 const calls = (command: string) => tauri.invoke.mock.calls.filter(c => c[0] === command);
 const q = (page: HTMLElement, selector: string) => page.querySelector<HTMLElement>(selector);
 function button(page: HTMLElement, name: string) {
@@ -133,6 +137,7 @@ beforeEach(() => {
     tasks: [task('t1', 'p1', 'running', 'Fix login'), task('t2', 'p1', 'verifying', 'Add tests'), task('t3', 'p2', 'queued', 'Beta task'),
       { ...task('t4', 'p1', 'interrupted', 'Crashed one'), interruption: { reason: 'process_crashed', phase: 'running' } }],
   };
+  attention = [];
   tauri.storeChanged = undefined;
   tauri.storeListeners = [];
   sessionsOf = {};
@@ -156,6 +161,9 @@ beforeEach(() => {
         return { ...added, local_path: String(args?.path) };
       }
       case 'adapters_list': return { version: 1, adapters: [{ id: 'claude', label: 'Claude', launch: { type: 'executable', program: 'C:\\bin\\claude.exe' }, args: [], auth_env_names: [], extra_env: [], client_fs: false }] };
+      // The backend's own counts must not matter: the shell counts the rows it shows.
+      case 'attention_list': return { items: attention, counts: { needs_reply: 0, needs_review: 0, background: 0 }, head_seq: 1 };
+      case 'acknowledge_opened': return 'written';
       case 'task_create': return createTask(args ?? {});
       case 'review_findings': return { verdict: null, reviewer: null, failure: null };
       case 'task_pr_status': return data.tasks.some(t => t.task_id === args?.taskId && t.state === 'ci') ? ciView({ kind: 'pending' }) : PR_VIEW;
@@ -220,7 +228,7 @@ describe('desktop shell (Tauri mode)', () => {
 
   it('shows no demo data at all', async () => {
     const page = await render();
-    await click(button(page, 'Session monitor, decisions needing attention: 0'));
+    await click(button(page, EMPTY_BELL));
     const text = page.textContent ?? '';
     for (const name of [...demoProjects.map(p => p.name), ...demoSessions.map(s => s.title), 'Refactor event types']) expect(text, name).not.toContain(name);
     expect(text).not.toContain('Review CI workflow');
@@ -403,15 +411,15 @@ describe('desktop shell (Tauri mode)', () => {
     expect(q(page, '[data-testid="adapters"]')).not.toBeNull();
   });
 
-  it('keeps the environment, language and notification buttons; the bell has no count and no items', async () => {
+  it('keeps the environment, language and notification buttons; the bell has no count and no items when nothing is listed', async () => {
     const page = await render();
     expect(button(page, 'Environment check')).toBeDefined();
     expect(button(page, 'Language settings')).toBeDefined();
-    const bell = button(page, 'Session monitor, decisions needing attention: 0')!;
+    const bell = button(page, EMPTY_BELL)!;
     expect(bell).toBeDefined();
     expect(q(page, '.bell-count')).toBeNull();
     await click(bell);
-    const inbox = q(page, '[role="dialog"][aria-label="Session monitor"]')!;
+    const inbox = q(page, '[role="dialog"][aria-label="Inbox"]')!;
     expect(inbox.querySelectorAll('.monitor-card')).toHaveLength(0);
     expect(inbox.textContent).not.toContain('Review CI workflow');
     await click(button(page, 'Toggle details'));
@@ -956,13 +964,13 @@ describe('desktop shell (Tauri mode)', () => {
     errors.mockRestore();
   });
 
-  it('the notification panel is not worded as a preview and says there are no notifications', async () => {
+  it('the inbox is not worded as a preview and says that nothing waits', async () => {
     const page = await render();
-    await click(button(page, 'Session monitor, decisions needing attention: 0'));
-    const text = q(page, '[role="dialog"][aria-label="Session monitor"]')!.textContent ?? '';
+    await click(button(page, EMPTY_BELL));
+    const text = q(page, INBOX)!.textContent ?? '';
     for (const key of ['monitor.explainer', 'monitor.empty', 'monitor.footer', 'monitor.subheading'] as const) expect(text, key).not.toContain(t('en-US', key));
     expect(text).not.toContain('SESSION SENTINEL');
-    expect(text).toContain(t('en-US', 'monitor.liveEmpty'));
+    expect(text).toContain(t('en-US', 'inbox.empty'));
   });
 
   it('a failed task moves to Done once it is selected', async () => {
@@ -1162,6 +1170,7 @@ describe('desktop shell (Tauri mode)', () => {
         ['interrupted', { ...outside, open_operations: lost.open_operations }, ['Check result', 'Resume task', 'Cancel task'], stopped(phase)],
         ['interrupted', outside, ['Resume task', 'Cancel task'], stopped(phase)],
       ]),
+      ['cancelled', { ...outside, open_operations: lost.open_operations }, ['Check result']],
       ['failed', outside, ['Retry task'], { failure: { code: 'operation_failed' } }],
     ];
     let shown: PrCiStatusView = PR_VIEW;
@@ -1263,7 +1272,7 @@ describe('desktop shell (Tauri mode)', () => {
     expect(new Set(calls('task_pr_status').map(c => c[1].taskId))).toEqual(new Set(['t1', 't2']));
   });
 
-  it('a task outside pr and ci shows no pull request panel, and only a completed one is asked for its pull request', async () => {
+  it('a task outside pr and ci shows no pull request panel, and only an ended one is asked for its pull request or an unknown outcome', async () => {
     const states = TASK_STATES.filter(state => state !== 'pr' && state !== 'ci');
     data.tasks = states.map(state => ({
       ...task(`s-${state}`, 'p1', state, `[${state}]`),
@@ -1275,7 +1284,7 @@ describe('desktop shell (Tauri mode)', () => {
       expect(q(page, 'h1')!.textContent).toBe(`[${state}]`);
       expect(q(page, '.pr-phase-panel'), state).toBeNull();
     }
-    expect(new Set(calls('task_pr_status').map(c => c[1].taskId))).toEqual(new Set(['s-completed']));
+    expect(new Set(calls('task_pr_status').map(c => c[1].taskId))).toEqual(new Set(['s-completed', 's-cancelled']));
   });
 
   it('a failed action on one task does not leave its error on the next task', async () => {
@@ -1872,5 +1881,349 @@ describe('P8-5b PR 1: Done, commit dialog, Re-run checks (Tauri mode)', () => {
     expect(q(page, '[data-testid="stub-commit"]')).not.toBeNull();
     await act(async () => { second.onCommitted('t1'); });
     expect(q(page, '[data-testid="stub-commit"]')).toBeNull();
+  });
+});
+
+describe('inbox (P8-2)', () => {
+  const REVIEWER = 'ses_review';
+  const ended = (id: string, role = 'implementation') => ({ session_id: id, role, state: 'closed', adapter_id: 'claude', live: false, outcome: 'succeeded' });
+  const failure: AttentionItem = { kind: 'needs_review', reason: 'failure_needs_decision', task_id: 't5' };
+  const childResult: AttentionItem = { kind: 'needs_review', reason: 'child_result_unviewed', task_id: 't1', session_id: REVIEWER };
+  let focused: boolean;
+  let hasFocus: ReturnType<typeof vi.spyOn>;
+  /** Sessions whose transcript never arrives. */
+  let unread: Set<string>;
+  const changed = async () => {
+    await act(async () => { for (const listener of tauri.storeListeners) listener({ payload: { head_seq: 9 } }); });
+    await flush();
+  };
+  const bell = (page: HTMLElement) => q(page, '.monitor-bell')!;
+  const rowOf = (page: HTMLElement, text: string) => [...page.querySelectorAll<HTMLElement>(`${INBOX} .monitor-card-main`)].find(b => b.textContent?.includes(text));
+  const acks = () => calls('acknowledge_opened').map(c => (c[1] as { target: unknown }).target);
+
+  beforeEach(() => {
+    focused = true;
+    unread = new Set();
+    hasFocus = vi.spyOn(document, 'hasFocus').mockImplementation(() => focused);
+    data.tasks = [...data.tasks, task('t5', 'p1', 'failed', 'Broke')];
+    sessionsOf = {
+      t1: [ended(REVIEWER, 'review'), { session_id: 'ses_live', role: 'implementation', state: 'idle', adapter_id: 'claude', live: true }],
+      t5: [ended('ses_t5')],
+    };
+    const base = tauri.invoke.getMockImplementation()!;
+    tauri.invoke.mockImplementation(async (c: string, a?: Record<string, unknown>) => {
+      if (c === 'transcript_page') {
+        const id = String(a?.sessionId);
+        if (unread.has(id)) return new Promise(() => undefined);
+        const items: unknown[] = [{ kind: 'agent_text', first_seq: 1, last_seq: 1, channel: 'agent_message', text: `reply in ${id}` }];
+        if (id !== 'ses_live') items.push({ kind: 'notice', seq: 2, code: 'session_closed', text: '' });
+        return { items, first_seq: 1, last_seq: 2, has_earlier: false, turn_running: false };
+      }
+      return base(c, a);
+    });
+  });
+  afterEach(() => { hasFocus.mockRestore(); commitStub.on = false; });
+
+  it('shows the backend items on the bell and in the inbox, and follows a store change', async () => {
+    attention = [
+      { kind: 'needs_reply', reason: 'approval_pending', task_id: 't1', session_id: 'ses_live', ref_id: 'a1' }, failure,
+      { kind: 'background', reason: 'queued', task_id: 't3' },
+      { kind: 'needs_review', reason: 'failure_needs_decision', task_id: 'of-a-removed-project' },
+    ];
+    const page = await render();
+    expect(bell(page).getAttribute('aria-label')).toBe('Inbox: 1 to answer, 1 to review, 1 running in background');
+    expect(q(page, '.bell-count')!.textContent).toBe('!2');
+    await click(bell(page));
+    expect([...page.querySelectorAll(`${INBOX} .monitor-card-main strong`)].map(e => e.textContent)).toEqual(['Fix login', 'Broke', 'Beta task']);
+    attention = [failure];
+    await changed();
+    expect([...page.querySelectorAll(`${INBOX} .monitor-card-main strong`)].map(e => e.textContent)).toEqual(['Broke']);
+    expect(q(page, '.bell-count')!.textContent).toBe('1');
+  });
+
+  it('keeps the last list and says so when a read fails, until the next read works', async () => {
+    attention = [failure];
+    const page = await render();
+    const base = tauri.invoke.getMockImplementation()!;
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    let broken = true;
+    tauri.invoke.mockImplementation(async (c: string, a?: Record<string, unknown>) => {
+      if (c === 'attention_list' && broken) throw { code: 'internal', message: 'no' };
+      return base(c, a);
+    });
+    await changed();
+    await click(bell(page));
+    expect(q(page, INBOX)!.textContent).toContain(t('en-US', 'inbox.failed'));
+    expect(rowOf(page, 'Broke')).toBeDefined();
+    broken = false;
+    await changed();
+    expect(q(page, INBOX)!.textContent).not.toContain(t('en-US', 'inbox.failed'));
+    warn.mockRestore();
+  });
+
+  it('a row selects its task, also in another project, closes the inbox and focuses the task title', async () => {
+    attention = [{ kind: 'background', reason: 'queued', task_id: 't3' }];
+    const page = await render();
+    await click(bell(page));
+    await click(rowOf(page, 'Beta task'));
+    expect(q(page, INBOX)).toBeNull();
+    expect(q(page, 'h1')!.textContent).toBe('Beta task');
+    expect(document.activeElement).toBe(q(page, 'h1'));
+    expect(q(page, '.project-item.project-active')!.textContent).toContain('Beta repo');
+    expect(window.localStorage.getItem(SELECTED_PROJECT_KEY)).toBe('p2');
+  });
+
+  it('a task in pr or ci: its row shows the PR panel, and nothing is acknowledged before the task ended', async () => {
+    data.tasks = [...data.tasks, task('t7', 'p1', 'pr', 'Ready to push'), task('t8', 'p1', 'ci', 'Waits for CI')];
+    sessionsOf.t8 = [ended('ses_t8')];
+    attention = [{ kind: 'needs_reply', reason: 'phase_decision_pending', task_id: 't7' }, { kind: 'background', reason: 'workflow_step', task_id: 't8' }];
+    const page = await render();
+    expect(bell(page).getAttribute('aria-label')).toBe('Inbox: 1 to answer, 0 to review, 1 running in background');
+    for (const title of ['Ready to push', 'Waits for CI']) {
+      await click(bell(page));
+      await click(rowOf(page, title));
+      expect(q(page, 'h1')!.textContent).toBe(title);
+      expect(q(page, '.pr-phase-panel'), title).not.toBeNull();
+    }
+    expect(page.textContent).toContain('reply in ses_t8');
+    expect(acks()).toEqual([]);
+    data.tasks = data.tasks.map(t => t.task_id === 't8' ? { ...t, state: 'completed' } : t);
+    attention = [{ kind: 'needs_review', reason: 'task_outcome_unviewed', task_id: 't8' }];
+    await changed();
+    expect(acks()).toEqual([{ target: 'task', task_id: 't8' }]);
+  });
+
+  it('a cancelled task whose push has an unknown outcome: its row leads to "Check result", which clears it', async () => {
+    data.tasks = [...data.tasks, task('t7', 'p1', 'cancelled', 'Cancelled while pushing')];
+    attention = [{ kind: 'needs_reply', reason: 'reconcile_needed', task_id: 't7', ref_id: 'op_1' }];
+    let open = [operation('git_push', 'outcome_unknown')];
+    const base = tauri.invoke.getMockImplementation()!;
+    tauri.invoke.mockImplementation(async (c: string, a?: Record<string, unknown>) => {
+      if (c === 'task_pr_status' && a?.taskId === 't7') return { ...PR_VIEW, task_state: 'cancelled', phase: { kind: 'outside' }, open_operations: open };
+      if (c === 'operation_reconcile') { open = []; attention = []; return { finding: 'not_applied', evidence: 'remote ref = absent' }; }
+      return base(c, a);
+    });
+    const page = await render();
+    expect(q(page, '.bell-count')!.textContent).toBe('!1');
+    await click(bell(page));
+    await click(rowOf(page, 'Cancelled while pushing'));
+    await click(button(page, 'Check result'));
+    expect(calls('operation_reconcile').map(c => c[1])).toEqual([{ taskId: 't7', operationId: 'op_1' }]);
+    expect(q(page, '.pr-phase-panel')!.textContent).toContain('It did not reach GitHub.');
+    expect(q(page, '.bell-count')).toBeNull();
+    expect(bell(page).getAttribute('aria-label')).toBe(EMPTY_BELL);
+    await click(bell(page));
+    expect(rowOf(page, 'Cancelled while pushing')).toBeUndefined();
+  });
+
+  it('ack_called_once_when_focused_and_rendered', async () => {
+    attention = [failure];
+    focused = false;
+    const page = await render();
+    await click(sidebarTask(page, 'Broke'));
+    expect(page.textContent).toContain('reply in ses_t5');
+    expect(acks()).toEqual([]);
+    focused = true;
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    await flush();
+    expect(acks()).toEqual([{ target: 'task', task_id: 't5' }]);
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    await click(button(page, 'Toggle details'));
+    expect(acks()).toHaveLength(1);
+  });
+
+  it('a result that comes back after the task ran again is acknowledged again', async () => {
+    attention = [failure];
+    const page = await render();
+    await click(sidebarTask(page, 'Broke'));
+    expect(acks()).toHaveLength(1);
+    attention = [];
+    await changed();
+    expect(acks()).toHaveLength(1);
+    attention = [failure];
+    await changed();
+    expect(acks()).toHaveLength(2);
+  });
+
+  it('a refused acknowledgement shows no error and is tried again with the next read', async () => {
+    attention = [failure];
+    const base = tauri.invoke.getMockImplementation()!;
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    tauri.invoke.mockImplementation(async (c: string, a?: Record<string, unknown>) => {
+      if (c === 'acknowledge_opened') throw { code: 'internal', message: 'no' };
+      return base(c, a);
+    });
+    const page = await render();
+    await click(sidebarTask(page, 'Broke'));
+    expect(acks()).toHaveLength(1);
+    expect(page.querySelector('[role="alert"]:not(.session-tabs-error)')).toBeNull();
+    await changed();
+    expect(acks()).toHaveLength(2);
+    warn.mockRestore();
+  });
+
+  it('does not acknowledge before the conversation is rendered, or behind the settings', async () => {
+    attention = [failure];
+    unread.add('ses_t5');
+    const page = await render();
+    await click(sidebarTask(page, 'Broke'));
+    expect(acks()).toEqual([]);
+    await click(sidebarTask(page, 'Fix login'));
+    unread.clear();
+    await click(q(page, '.sidebar-bottom button'));
+    await click(sidebarTask(page, 'Broke'));
+    expect(page.textContent).toContain('reply in ses_t5');
+    expect(acks()).toEqual([]);
+    await act(async () => { q(page, '[data-settings-view]')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+    expect(q(page, '[data-settings-view]')).toBeNull();
+    await flush();
+    expect(acks()).toEqual([{ target: 'task', task_id: 't5' }]);
+  });
+
+  it('a result that arrives behind a dialog is acknowledged only once the dialog is closed', async () => {
+    const press = (el: Element | null) => act(async () => { el!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); });
+    const TIER = '[role="dialog"][aria-labelledby="policy-tier-title"]';
+    commitStub.on = true;
+    sessionsOf.t1 = [ended(REVIEWER, 'review'), { session_id: 'ses_live', role: 'primary', state: 'idle', adapter_id: 'claude', live: true }];
+    const base = tauri.invoke.getMockImplementation()!;
+    tauri.invoke.mockImplementation(async (c: string, a?: Record<string, unknown>) => {
+      if (c === 'project_tier_assess') return tierFixture.view;
+      if (c === 'update_settings_get') return { update_auto_check: true };
+      if (c === 'update_check') return { current: '0.1.0-alpha.0', latest: '0.1.0-alpha.1', tag: 'v0.1.0-alpha.1', available: true };
+      if (c === 'changes_summary') return {
+        status: { upstream: { kind: 'no_remote' }, staged: 1, unstaged: 0, untracked: 0, conflicted: 0, ignored: 0, ignored_capped: false },
+        changes: { files: [], files_capped: false, added: 0, removed: 0 },
+      };
+      return base(c, a);
+    });
+    const page = await render();
+    for (let i = 0; i < 100 && q(page, 'main.main [data-update-banner]') === null; i++) await act(async () => { await new Promise(r => setTimeout(r, 50)); });
+    await click(sidebarTask(page, 'Fix login'));
+    await click(q(page, `[data-session-id="${REVIEWER}"]`));
+    const dialogs: Array<[string, string, () => Promise<void>]> = [
+      ['New task', '[data-create-task]', () => press(q(page, '[data-create-task] textarea'))],
+      ['Add project', '[data-add-project]', () => press(q(page, '[data-add-project] section'))],
+      ['Done — run checks', '[data-commit-dialog]', () => act(async () => { commitStub.props.at(-1)!.onClose(); })],
+      ['Update', '[data-update-dialog]', () => press(document.body)],
+      ['Review', TIER, () => press(q(page, TIER))],
+    ];
+    for (const [n, [opener, dialog, close]] of dialogs.entries()) {
+      await click(button(page, opener));
+      expect(q(page, dialog), opener).not.toBeNull();
+      attention = [childResult];
+      await changed();
+      expect(acks(), opener).toHaveLength(n);
+      await close();
+      await act(async () => { window.dispatchEvent(new Event('focus')); });
+      await flush();
+      expect(q(page, dialog), opener).toBeNull();
+      expect(acks(), opener).toHaveLength(n + 1);
+      attention = [];
+      await changed();
+    }
+  });
+
+  it('what was rendered of the previous task does not count for the next one', async () => {
+    data.tasks = [...data.tasks, task('t6', 'p1', 'failed', 'Broke too')];
+    sessionsOf.t6 = [ended('ses_t6')];
+    unread.add('ses_t6');
+    attention = [failure, { ...failure, task_id: 't6' }];
+    const page = await render();
+    await click(sidebarTask(page, 'Broke'));
+    await click(sidebarTask(page, 'Broke too'));
+    expect(acks()).toEqual([{ target: 'task', task_id: 't5' }]);
+  });
+
+  it('a task that ended without any session is acknowledged from its state alone', async () => {
+    attention = [failure];
+    sessionsOf = {};
+    const page = await render();
+    await click(sidebarTask(page, 'Broke'));
+    expect(acks()).toEqual([{ target: 'task', task_id: 't5' }]);
+  });
+
+  it('only a result that matches the state on screen is acknowledged', async () => {
+    attention = [{ ...failure, reason: 'task_outcome_unviewed' }, { ...failure, task_id: 't1' }];
+    const page = await render();
+    await click(sidebarTask(page, 'Broke'));
+    await click(sidebarTask(page, 'Fix login'));
+    expect(acks()).toEqual([]);
+  });
+
+  it('inbox_click_does_not_ack: a sub-task row opens that session, whose rendered result is then acknowledged', async () => {
+    attention = [childResult, failure];
+    unread.add(REVIEWER);
+    const page = await render();
+    await click(sidebarTask(page, 'Fix login'));
+    expect(q(page, '.session-tabs [aria-selected="true"]')!.dataset.sessionId).toBe('ses_live');
+    await click(bell(page));
+    expect(acks()).toEqual([]);
+    await click(rowOf(page, 'A sub-task has a new result'));
+    expect(q(page, '.session-tabs [aria-selected="true"]')!.dataset.sessionId).toBe(REVIEWER);
+    expect(acks()).toEqual([]);
+    unread.clear();
+    await click(q(page, '[data-session-id="ses_live"]'));
+    expect(q(page, '.session-tabs [aria-selected="true"]')!.dataset.sessionId).toBe('ses_live');
+    await changed();
+    expect(q(page, '.session-tabs [aria-selected="true"]')!.dataset.sessionId, 'the row does not pull the user back').toBe('ses_live');
+    expect(acks()).toEqual([]);
+    await click(q(page, `[data-session-id="${REVIEWER}"]`));
+    expect(acks()).toEqual([{ target: 'session', session_id: REVIEWER }]);
+  });
+
+  it('a sub-task row, and every tab change after it, leaves one conversation on screen: the selected session\'s', async () => {
+    attention = [childResult];
+    const page = await render();
+    await click(sidebarTask(page, 'Fix login'));
+    const conversations = () => [...page.querySelectorAll('.transcript')].map(e => e.querySelector('.transcript-text')?.textContent);
+    expect(conversations()).toEqual(['reply in ses_live']);
+    await click(bell(page));
+    await click(rowOf(page, 'A sub-task has a new result'));
+    expect(conversations()).toEqual([`reply in ${REVIEWER}`]);
+    expect(acks()).toEqual([{ target: 'session', session_id: REVIEWER }]);
+    for (const id of ['ses_live', REVIEWER, 'ses_live']) {
+      await click(q(page, `[data-session-id="${id}"]`));
+      expect(conversations()).toEqual([`reply in ${id}`]);
+      expect(page.querySelectorAll('form.composer')).toHaveLength(1);
+    }
+  });
+
+  it('the tier dialog over the open inbox: focus returns, the result behind it then counts, and a row still leads to another project', async () => {
+    const tierDialog = () => q(page, '[role="dialog"][aria-labelledby="policy-tier-title"]');
+    const review = () => q(page, '.task-sidebar [data-tier-upgrade] button');
+    const base = tauri.invoke.getMockImplementation()!;
+    tauri.invoke.mockImplementation(async (c: string, a?: Record<string, unknown>) => c === 'project_tier_assess' ? tierFixture.view : base(c, a));
+    const page = await render();
+    await click(sidebarTask(page, 'Broke'));
+    await click(bell(page));
+    const opener = review();
+    opener!.focus();
+    await click(opener);
+    expect(tierDialog()!.contains(document.activeElement)).toBe(true);
+    attention = [failure, { kind: 'background', reason: 'queued', task_id: 't3' }];
+    await changed();
+    expect(tierDialog()!.contains(document.activeElement)).toBe(true);
+    expect(acks()).toEqual([]);
+    await act(async () => { tierDialog()!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); });
+    await flush();
+    expect(tierDialog()).toBeNull();
+    expect(acks()).toEqual([{ target: 'task', task_id: 't5' }]);
+    expect(document.activeElement).toBe(opener);
+    expect([...page.querySelectorAll<HTMLElement>('*')].filter(e => e.inert === true)).toEqual([]);
+    await click(rowOf(page, 'Beta task'));
+    expect(document.activeElement).toBe(q(page, 'h1'));
+    expect(q(page, 'h1')!.textContent).toBe('Beta task');
+    expect(q(page, '.task-sidebar [data-tier-upgrade]')!.textContent).toContain('Beta repo');
+  });
+
+  it('a sub-task that is still open on screen is not acknowledged, and is not listed unless it needs a reply', async () => {
+    attention = [{ ...childResult, session_id: 'ses_live' }, { kind: 'background', reason: 'agent_working', task_id: 't1', session_id: 'ses_live' },
+      { kind: 'needs_reply', reason: 'agent_turn_ended', task_id: 't1', session_id: 'ses_live' }];
+    const page = await render();
+    expect(q(page, '.bell-count')!.textContent).toBe('!2');
+    await click(sidebarTask(page, 'Fix login'));
+    expect(page.textContent).toContain('reply in ses_live');
+    expect(acks()).toEqual([]);
+    expect(bell(page).getAttribute('aria-label')).toBe('Inbox: 1 to answer, 0 to review, 0 running in background');
   });
 });

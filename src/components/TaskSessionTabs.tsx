@@ -45,12 +45,16 @@ function nextPicked(previous: Loaded | null, list: TaskSessionView[]): string | 
  * live session whichever tab is shown, so a composer can stay mounted behind a read-only tab. Results of a request that
  * started under another `taskId` are dropped; mount with `key={taskId}` as well. A new `refresh` reads
  * the list again: a prompt that waits for its turn is not in the store, so no change announces it.
+ * `open` (a new object per request) selects a session as if its tab was pressed, once the list has it.
+ * `onEmpty` reports whether the list was read and the task has no session.
  */
-export function TaskSessionTabs({ taskId, refresh = 0, onSelect, onLive }: {
+export function TaskSessionTabs({ taskId, refresh = 0, onSelect, onLive, open, onEmpty }: {
   taskId: string;
   refresh?: number;
   onSelect: (session: TaskSessionView | null) => void;
   onLive?: (session: TaskSessionView | null) => void;
+  open?: { sessionId: string } | null;
+  onEmpty?: (empty: boolean) => void;
 }) {
   const tr = useT();
   const uid = useId();
@@ -96,6 +100,22 @@ export function TaskSessionTabs({ taskId, refresh = 0, onSelect, onLive }: {
     });
   }, [taskId, version, refresh]);
 
+  const opened = useRef<typeof open>(null);
+  useEffect(() => {
+    if (!open || opened.current === open || !loaded?.list.some(s => s.session_id === open.sessionId)) return;
+    opened.current = open;
+    setLoaded(old => old === null ? old : { ...old, picked: open.sessionId });
+  }, [open, loaded]);
+
+  const empty = loaded?.list.length === 0;
+  const reportEmpty = useRef(onEmpty);
+  reportEmpty.current = onEmpty;
+  useEffect(() => {
+    if (!empty) return;
+    reportEmpty.current?.(true);
+    return () => reportEmpty.current?.(false);
+  }, [empty]);
+
   const selected = effectiveSession(loaded);
   const selectedId = selected?.session_id ?? null;
   useEffect(() => { report.current(selected); }, [selectedId, selected?.state, selected?.live, selected?.adapter_id]);
@@ -138,6 +158,7 @@ export function TaskSessionTabs({ taskId, refresh = 0, onSelect, onLive }: {
   };
   const labels = list.map(label);
   const pick = (index: number) => {
+    opened.current = open;
     setLoaded(old => old === null ? old : { ...old, picked: list[index]!.session_id });
     tabs.current?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[index]?.focus();
   };
