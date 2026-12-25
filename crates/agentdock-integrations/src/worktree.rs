@@ -816,7 +816,7 @@ mod tests {
     #[test]
     fn symlink_permission_stderr_classified() {
         assert!(is_symlink_permission_error(RECORDED));
-        for link in ["docs/a link", "連結/x"] {
+        for link in ["a folder/a link", "連結/x"] {
             let stderr = RECORDED.replace("symlink link:", &format!("symlink {link}:"));
             assert!(is_symlink_permission_error(&stderr), "{stderr}");
         }
