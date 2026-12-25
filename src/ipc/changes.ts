@@ -12,7 +12,7 @@ export const UPSTREAM_KINDS = ['no_remote', 'no_upstream', 'tracking', 'gone'] a
 export const CHANGE_KINDS = ['added', 'modified', 'deleted', 'renamed', 'untracked', 'type_changed', 'conflicted'] as const;
 /** IPC-only: authority = the error → code mapping in commands/changes.rs; mirrored by the fixture `error_codes`. */
 export const CHANGES_ERROR_CODES = [
-  'not_found', 'worktree_not_ready', 'internal', 'git_failed',
+  'not_found', 'worktree_not_ready', 'internal', 'git_failed', 'untrusted_repo_config',
   'path_not_changed', 'sensitive_file', 'binary_file', 'file_not_readable',
 ] as const;
 export type ChangeKind = typeof CHANGE_KINDS[number];

@@ -170,7 +170,7 @@ describe('CommitDialog', () => {
     await type(page, text);
     await act(async () => { commitButton(page).click(); });
     await flush();
-    expect(page.querySelector('[role="alert"]')!.textContent).toBe(t('en-US', 'tasks.error.sensitive_files'));
+    expect(page.querySelector('[role="alert"]')!.textContent).toBe(t('en-US', 'tasks.error.sensitive_files', { message: 'raw' }));
     expect(field(page).value).toBe(text);
     expect(field(page).disabled).toBe(false);
     expect(commitButton(page).disabled).toBe(false);
@@ -182,6 +182,32 @@ describe('CommitDialog', () => {
     await flush();
     expect(doneCalls()).toEqual([{ taskId: 'tsk_a', commitMessage: text }, { taskId: 'tsk_a', commitMessage: text }]);
     expect(h.onCommitted).toHaveBeenCalledTimes(1);
+  });
+
+  it('says how to set the commit identity, keeps the text, and sends again on the next click', async () => {
+    doneHandler = () => { throw { code: 'commit_identity_missing', message: 'raw' }; };
+    const { page, h } = await render();
+    await type(page, 'fix: keep me');
+    await act(async () => { commitButton(page).click(); });
+    await flush();
+    expect(page.querySelector('[role="alert"]')!.textContent).toContain('git config --global user.name');
+    expect(field(page).value).toBe('fix: keep me');
+    expect(h.onClose).not.toHaveBeenCalled();
+    await act(async () => { commitButton(page).click(); });
+    await flush();
+    expect(doneCalls()).toHaveLength(2);
+  });
+
+  it('shows what Git said as plain text', async () => {
+    doneHandler = () => { throw { code: 'git_failed', message: '<img src=x>' }; };
+    const { page } = await render();
+    await type(page, 'x');
+    await act(async () => { commitButton(page).click(); });
+    await flush();
+    const alert = page.querySelector('[role="alert"]')!;
+    expect(alert.textContent).toContain('<img src=x>');
+    expect(alert.textContent).not.toContain('{message}');
+    expect(alert.querySelector('img')).toBeNull();
   });
 
   it('shows the raw message for a code it does not know', async () => {

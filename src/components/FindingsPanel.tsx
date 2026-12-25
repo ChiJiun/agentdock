@@ -175,7 +175,7 @@ function Panel({ task, onChanged, drafts }: PanelProps): ReactElement {
     if (code === 'reviewer_running' && (err as { close_failed?: unknown }).close_failed === true) return tr('review.reviewerStuck');
     if (code !== undefined && Object.hasOwn(COMPLETE_TEXT, code)) return tr(COMPLETE_TEXT[code]!);
     const text = code !== undefined && ERROR_TEXT_CODES.includes(code)
-      ? tr(`tasks.error.${code}` as MessageKey)
+      ? tr(`tasks.error.${code}` as MessageKey, { message: messageOf(err) })
       : tr('tasks.error.unknown', { message: messageOf(err) });
     return `${text} ${tr('review.error.nextStep')}`;
   };

@@ -150,6 +150,16 @@ describe('"Done — run checks"', () => {
     expect(page.querySelector('[role="alert"]')!.textContent).toContain('unexpected shape');
   });
 
+  it('says why Git refused the repository config, and sends nothing', async () => {
+    summaryHandler = () => { throw { code: 'untrusted_repo_config', message: 'core.hookspath: can run a program' }; };
+    const { page, onNeedCommit } = await render(task('t1', 'running'));
+    await click(find(page, 'Done — run checks'));
+    expect(calls('task_done')).toEqual([]);
+    expect(onNeedCommit).not.toHaveBeenCalled();
+    expect(page.querySelector('[role="alert"]')!.textContent)
+      .toBe(t('en-US', 'tasks.error.untrusted_repo_config', { message: 'core.hookspath: can run a program' }));
+  });
+
   it('shows the specific "agent still working" text when the backend refuses with session_failed, and can be tried again', async () => {
     doneHandler = () => { throw { code: 'session_failed', message: 'raw' }; };
     const { page } = await render(task('t1', 'running'));

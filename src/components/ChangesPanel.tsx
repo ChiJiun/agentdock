@@ -25,6 +25,7 @@ const ERRORS: Record<ChangesErrorCode | StartupCode, MessageKey> = {
   worktree_not_ready: 'changes.error.worktree_not_ready',
   internal: 'changes.error.internal',
   git_failed: 'changes.error.git_failed',
+  untrusted_repo_config: 'changes.error.untrusted_repo_config',
   path_not_changed: 'changes.error.path_not_changed',
   sensitive_file: 'changes.sensitive',
   binary_file: 'changes.binaryFile',

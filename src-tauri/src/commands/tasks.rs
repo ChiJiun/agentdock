@@ -22,9 +22,11 @@ use agentdock_core::attention::{derive_attention, AttentionItem, AttentionReason
 use agentdock_core::payload::task::AcceptanceChecklist;
 use agentdock_core::{AdapterId, InterruptionReason, ProjectId, ResumePhase, TaskId, TaskState};
 use agentdock_integrations::git::write::WriteError;
+use agentdock_integrations::git::GitError;
 use agentdock_integrations::github::Gh;
+use agentdock_integrations::worktree::WorktreeError;
 use agentdock_orchestrator::checks::CheckServiceError;
-use agentdock_orchestrator::tasks::WORKTREE_CHANGED_AFTER_CHECKS;
+use agentdock_orchestrator::tasks::{hidden_in_path, WORKTREE_CHANGED_AFTER_CHECKS};
 use agentdock_orchestrator::{
     AdapterLookup, DispatchRefusal, GitHubAccess, NewTask, ProjectLookup, ProjectServices,
     ProjectUnavailable, PublishError, PublishService, TaskError,
@@ -32,7 +34,9 @@ use agentdock_orchestrator::{
 use agentdock_store::{Store, TaskRow};
 use serde::Serialize;
 
+use super::changes::git_message;
 use super::checks::{host_path_dirs, repo_services};
+use super::publish::git_error_code;
 use super::update::host_env;
 use super::{when_ready, IpcError};
 use crate::bootstrap::PR_BODY_DIR;
@@ -215,8 +219,21 @@ pub(crate) async fn warm_projects(ready: &Arc<Ready>) {
     ready.tasks.release_scheduling();
 }
 
+/// The Git failure inside a refused action: reading HEAD wraps it as `Worktree`, the commit as
+/// `Publish`.
+fn git_failure(e: &TaskError) -> Option<&GitError> {
+    match e {
+        TaskError::Worktree(WorktreeError::Git(g))
+        | TaskError::Publish(PublishError::Write(WriteError::Git(g))) => Some(g),
+        _ => None,
+    }
+}
+
 /// The IPC code of every `TaskError` (exhaustive: a new variant fails to compile here).
 pub fn task_error_code(e: &TaskError) -> &'static str {
+    if let Some(g) = git_failure(e) {
+        return git_error_code(g);
+    }
     match e {
         TaskError::Transition(_) => "transition_refused",
         TaskError::NotFound => "task_not_found",
@@ -243,6 +260,12 @@ pub fn task_error_code(e: &TaskError) -> &'static str {
         TaskError::Publish(PublishError::WorktreeNotReady) => "worktree_not_ready",
         TaskError::Publish(PublishError::Write(WriteError::SensitiveFiles(_))) => "sensitive_files",
         TaskError::Publish(PublishError::Write(WriteError::BadMessage)) => "bad_message",
+        TaskError::Publish(PublishError::Write(WriteError::IdentityMissing)) => {
+            "commit_identity_missing"
+        }
+        TaskError::Publish(PublishError::CommittedWithoutCheckpoint { .. }) => {
+            "committed_without_checkpoint"
+        }
         TaskError::Publish(_) => "publish_failed",
         TaskError::Store(_) => "internal",
         TaskError::Approval(_) => "approval_failed",
@@ -250,9 +273,16 @@ pub fn task_error_code(e: &TaskError) -> &'static str {
     }
 }
 
-/// Only the transition refusal and the fixed-text variants show their own text; wrapped errors
-/// may name paths or the database, so they get a fixed message.
+/// Only the transition refusal, the fixed-text variants and a Git failure ([`git_message`]) show
+/// their own text; other wrapped errors may name paths or the database, so they get a fixed
+/// message.
 pub(crate) fn task_error(e: &TaskError) -> IpcError {
+    if let Some(g) = git_failure(e) {
+        return IpcError {
+            code: git_error_code(g).to_string(),
+            message: git_message(g),
+        };
+    }
     let message = match e {
         TaskError::Transition(_)
         | TaskError::NotFound
@@ -283,6 +313,13 @@ pub(crate) fn task_error(e: &TaskError) -> IpcError {
         TaskError::Publish(PublishError::Write(WriteError::BadMessage)) => {
             "the commit message is not valid".to_string()
         }
+        TaskError::Publish(PublishError::Write(WriteError::IdentityMissing)) => {
+            "git has no user name and e-mail for commits".to_string()
+        }
+        // Not `reason`: it can quote the database.
+        TaskError::Publish(PublishError::CommittedWithoutCheckpoint { .. }) => {
+            "committed, but the commit was not recorded".to_string()
+        }
         TaskError::Worktree(_)
         | TaskError::Session(_)
         | TaskError::Checks(_)
@@ -308,7 +345,7 @@ fn sensitive_files_message(files: &[String]) -> String {
         .map(|f| {
             f.chars()
                 .take(SENSITIVE_PATH_CHARS)
-                .map(|c| if c.is_control() { '?' } else { c })
+                .map(|c| if hidden_in_path(c) { '?' } else { c })
                 .collect()
         })
         .collect();
@@ -690,6 +727,7 @@ task_error_table! {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::commands::publish::git_error_samples;
     use agentdock_core::payload::common::{Failure, Interruption};
     use agentdock_core::EventEnvelope;
     use agentdock_orchestrator::TaskFailureCode;
@@ -919,7 +957,6 @@ mod tests {
     #[test]
     fn task_error_codes_match_fixture() {
         use agentdock_orchestrator::checks::CheckServiceError;
-        use agentdock_orchestrator::PublishError;
         let samples = task_error_samples();
         for (i, e) in samples.iter().enumerate() {
             assert_eq!(task_error_position(e), i);
@@ -934,9 +971,20 @@ mod tests {
                 ".env".into(),
             ]))),
             TaskError::Publish(PublishError::Write(WriteError::BadMessage)),
+            TaskError::Publish(PublishError::Write(WriteError::IdentityMissing)),
+            committed_without_checkpoint(""),
         ];
         let mut codes: Vec<&str> = samples.iter().map(task_error_code).collect();
         codes.extend(nested.iter().map(task_error_code));
+        let git = git_error_samples()
+            .into_iter()
+            .map(|g| TaskError::Worktree(WorktreeError::Git(g)))
+            .chain(git_error_samples().into_iter().map(published));
+        for code in git.map(|e| task_error_code(&e)) {
+            if !codes.contains(&code) && !PROJECT_SETUP_CODES.contains(&code) {
+                codes.push(code);
+            }
+        }
         codes.extend(PROJECT_SETUP_CODES);
         assert_eq!(fixture()["error_codes"], serde_json::json!(codes));
         assert_eq!(
@@ -958,9 +1006,46 @@ mod tests {
         assert!(!ipc.message.contains("dir/.env11"), "{}", ipc.message);
         assert!(ipc.message.contains("and 2 more"), "{}", ipc.message);
         let ctl = task_error(&TaskError::Publish(PublishError::Write(
-            WriteError::SensitiveFiles(vec!["a\nb".into()]),
+            WriteError::SensitiveFiles(vec!["a\nb\u{202E}".into()]),
         )));
-        assert!(!ctl.message.contains('\n'));
+        assert!(!ctl.message.contains(['\n', '\u{202E}']));
+    }
+
+    fn published(g: GitError) -> TaskError {
+        TaskError::Publish(PublishError::Write(WriteError::Git(g)))
+    }
+
+    fn committed_without_checkpoint(reason: &str) -> TaskError {
+        TaskError::Publish(PublishError::CommittedWithoutCheckpoint {
+            committed: agentdock_integrations::git::write::Committed {
+                head_sha: "a".repeat(40),
+                branch: "agentdock/task-0123456789ab".into(),
+            },
+            reason: reason.into(),
+        })
+    }
+
+    /// The commit's Git failure and the one of reading HEAD both keep code and reason.
+    #[test]
+    fn done_git_failure_keeps_the_reason() {
+        let failed = || GitError::Failed {
+            status: 128,
+            stderr: "gpg failed to sign the data (/srv/someone/repo)".into(),
+        };
+        for e in [
+            published(failed()),
+            TaskError::Worktree(WorktreeError::Git(failed())),
+        ] {
+            let ipc = task_error(&e);
+            assert_eq!(ipc.code, "git_failed");
+            assert!(ipc.message.contains("gpg failed to sign the data"));
+            assert!(!ipc.message.contains("someone"), "{}", ipc.message);
+        }
+        let ipc = task_error(&published(GitError::UntrustedRepoConfig(vec![])));
+        assert_eq!(ipc.code, "untrusted_repo_config");
+        let ipc = task_error(&committed_without_checkpoint(r"db at C:\Users\someone"));
+        assert_eq!(ipc.code, "committed_without_checkpoint");
+        assert!(!ipc.message.contains("someone"), "{}", ipc.message);
     }
 
     /// Wrapped errors may name paths or the database: they get a fixed text.

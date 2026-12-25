@@ -40,14 +40,14 @@ pub const PUBLISH_SETUP_CODES: [&str; 5] = [
 /// row gives the tests a sample.
 macro_rules! error_codes {
     ($code:ident, $samples:ident, $ty:ty, { $($pat:pat => $value:expr, $sample:expr;)+ }) => {
-        fn $code(e: &$ty) -> &'static str {
+        pub(crate) fn $code(e: &$ty) -> &'static str {
             match e {
                 $($pat => $value,)+
             }
         }
 
         #[cfg(test)]
-        fn $samples() -> Vec<$ty> {
+        pub(crate) fn $samples() -> Vec<$ty> {
             vec![$($sample,)+]
         }
     };
@@ -106,6 +106,7 @@ error_codes!(write_error_code, write_error_samples, WriteError, {
     WriteError::BadArgument => "bad_git_argument", WriteError::BadArgument;
     WriteError::Rejected => "push_rejected", WriteError::Rejected;
     WriteError::Unconfirmed(_) => "push_unconfirmed", WriteError::Unconfirmed(SECRET.into());
+    WriteError::IdentityMissing => "commit_identity_missing", WriteError::IdentityMissing;
     WriteError::Git(e) => git_error_code(e), WriteError::Git(GitError::NotFound);
 });
 

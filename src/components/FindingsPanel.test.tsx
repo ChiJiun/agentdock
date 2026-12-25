@@ -15,7 +15,7 @@ import fixture from '../../src-tauri/tests/fixtures/ipc/findings_view.json';
 import { FindingsPanel, REVIEW_POLL_MS, type ReviewDrafts } from './FindingsPanel';
 import { LanguageProvider } from '../i18n/context';
 import type { Locale } from '../i18n/language';
-import { catalogs } from '../i18n/messages';
+import { catalogs, t } from '../i18n/messages';
 import { REVIEW_VERDICT_ERRORS, type TaskState } from '../ipc/contract';
 import { TASK_ERROR_CODES, type TaskView } from '../ipc/tasks';
 import { REVIEW_ERROR_CODES, REVIEW_FAILURE_CODES, type FindingsView, type VerdictView } from '../ipc/review';
@@ -365,9 +365,10 @@ describe('FindingsPanel commands', () => {
       worktree_changed_after_checks: en['review.error.worktreeChanged'],
       worktree_not_ready: en['review.error.worktreeNotReady'],
     };
-    const text = own[code] ?? en[`tasks.error.${code}` as keyof typeof en];
-    expect(alertText(page)).toContain(text);
-    expect(alertText(page)).not.toContain('raw-backend-text');
+    const key = `tasks.error.${code}` as keyof typeof en;
+    const quotes = own[code] === undefined && en[key].includes('{message}');
+    expect(alertText(page)).toContain(own[code] ?? t('en-US', key, { message: 'raw-backend-text' }));
+    expect(alertText(page).includes('raw-backend-text')).toBe(quotes);
     if (!own[code] && !['reviewer_running', 'no_mergeable_verdict', 'commit_already_pushed', 'bad_objective'].includes(code)) expect(alertText(page)).toContain(en['review.error.nextStep']);
   });
 

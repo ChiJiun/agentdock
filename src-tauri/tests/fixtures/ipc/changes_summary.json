@@ -61,6 +61,7 @@
     "worktree_not_ready",
     "internal",
     "git_failed",
+    "untrusted_repo_config",
     "path_not_changed",
     "sensitive_file",
     "binary_file",

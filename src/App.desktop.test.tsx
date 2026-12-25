@@ -1354,7 +1354,7 @@ describe('P8-5b PR 1: Done, commit dialog, Re-run checks (Tauri mode)', () => {
     await click(dialogButton(page, 'Commit and run checks'));
     expect(dialog(page)).not.toBeNull();
     expect((q(page, '#commit-dialog-message') as HTMLTextAreaElement).value).toBe(' keep me ');
-    expect(q(page, '[role="dialog"] [role="alert"]')!.textContent).toBe(t('en-US', 'tasks.error.sensitive_files'));
+    expect(q(page, '[role="dialog"] [role="alert"]')!.textContent).toBe(t('en-US', 'tasks.error.sensitive_files', { message: 'raw' }));
     await escape(q(page, '#commit-dialog-message'));
     expect(dialog(page)).toBeNull();
   });

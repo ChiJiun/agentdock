@@ -364,8 +364,8 @@ impl PublishService {
     /// it (`Orphan`); the check here covers a switch after the probe. A commit that landed on
     /// another branch gets no checkpoint (`CommittedWithoutCheckpoint` with the real branch).
     ///
-    /// When `commit_all` fails: its refusals before `git commit` (`NothingToCommit`,
-    /// `SensitiveFiles`, `BadMessage`) are returned as they are. A `Git(_)` error may come after
+    /// When `commit_all` fails: its refusals without a commit (`NothingToCommit`, `SensitiveFiles`,
+    /// `BadMessage`, `IdentityMissing`) are returned as they are. A `Git(_)` error may come after
     /// `git commit` ran: if HEAD can be read again, moved, and its parent is the HEAD from before,
     /// the result is `CommittedWithoutCheckpoint` (a heuristic: a commit someone else made at
     /// that moment looks the same). If HEAD cannot be read again, the `Git(_)` error is returned,

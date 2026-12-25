@@ -37,8 +37,10 @@ describe('publishProblem', () => {
 
   it('task_codes_use_the_task_texts_first_then_the_publish_texts', () => {
     const own: Record<string, string> = { transition_refused: en('pr.error.changed'), ci_not_accepted: en('ci.notAccepted') };
-    for (const code of TASK_ERROR_CODES) expect(problemText(en, { code }, 'task'), code).toBe(own[code] ?? en(`tasks.error.${code}`));
-    for (const [code, text] of Object.entries(own)) expect(problemText(en, { code }, 'task'), code).toBe(text);
+    for (const code of TASK_ERROR_CODES) {
+      expect(problemText(en, { code, message: RAW }, 'task'), code).toBe(own[code] ?? en(`tasks.error.${code}`, { message: RAW }));
+    }
+    for (const [code, text] of Object.entries(own)) expect(problemText(en, { code, message: RAW }, 'task'), code).toBe(text);
     expect(problemText(en, { code: 'starting' }, 'task')).toBe(en('tasks.error.starting'));
     expect(problemText(en, { code: 'gh_failed' }, 'task')).toBe(`${en('publish.error.gh_failed')} ${en('publish.fix.gh_failed')}`);
     expect(problemText(en, { code: 'brand_new', message: RAW }, 'task')).toBe(en('tasks.error.unknown', { message: RAW }));

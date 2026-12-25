@@ -13,7 +13,7 @@ import type { Locale } from '../i18n/language';
 import { TASK_STATES, type TaskState } from '../ipc/contract';
 import { TASK_ERROR_CODES, type TaskView } from '../ipc/tasks';
 import { REVIEW_ERROR_CODES } from '../ipc/review';
-import { catalogs } from '../i18n/messages';
+import { catalogs, t } from '../i18n/messages';
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -247,6 +247,13 @@ describe('TaskActions', () => {
     const { page } = await render(view('running'), vi.fn(), 'zh-TW');
     expect(button(page, '暫停')).toBeDefined();
     expect(button(page, '取消任務')).toBeDefined();
+  });
+
+  it('a_text_with_details_shows_the_backend_message', async () => {
+    tauri.invoke.mockRejectedValueOnce({ code: 'git_failed', message: 'gpg failed' });
+    const { page } = await render(view('running'));
+    await click(button(page, 'Pause'));
+    expect(page.querySelector('[role="alert"]')?.textContent).toBe(t('en-US', 'tasks.error.git_failed', { message: 'gpg failed' }));
   });
 
   it('every_task_error_code_has_text_in_both_locales', () => {
