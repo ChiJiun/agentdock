@@ -64,6 +64,15 @@ async function chooseFormat(value: string) {
 }
 
 describe('DogfoodPanel', () => {
+  it('says that text which looks like a secret is masked, in both languages', async () => {
+    for (const [locale, text] of [['en-US', 'Text that looks like a secret is replaced with [REDACTED].'], ['zh-TW', '疑似機密的文字會以 [REDACTED] 取代。']] as const) {
+      await mount(locale);
+      expect(container.textContent).toContain(text);
+      act(() => root?.unmount());
+      container.remove();
+    }
+  });
+
   it('shows the summary and the gate as text', async () => {
     await mount();
     const pairs = Object.fromEntries([...container.querySelectorAll('dl > div')].map(d => [d.querySelector('dt')!.textContent, d.querySelector('dd')!.textContent]));

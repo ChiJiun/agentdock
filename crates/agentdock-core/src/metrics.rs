@@ -10,7 +10,7 @@ use serde::Serialize;
 use crate::event::EventEnvelope;
 use crate::payload::approval::{Refusal, ResolvedState};
 use crate::payload::check::CheckFinishState;
-use crate::payload::common::{UsageScope, UsageSource};
+use crate::payload::common::{SummarySource, UsageScope, UsageSource};
 use crate::payload::session::PromptOrigin;
 use crate::payload::{ApprovalResolvedPayload, EventBody};
 use crate::redact::Redactor;
@@ -134,11 +134,22 @@ pub fn one_line(text: &str) -> String {
     flat(text, ' ')
 }
 
-/// [`one_line`] of the redacted `text`. A secret can be split by a line break or a control
-/// character, so the text is also redacted with those breaks left out. Where the two results
-/// differ, a secret may touch a break: the line ends there with a marker. Best effort, like
+/// [`one_line`] of the redacted `text`. A hidden character can split a secret, and it can also be
+/// the boundary a rule needs in front of one, so the text is redacted both as one line and as it
+/// was written; where the two results differ, the line ends with a marker. Best effort, like
 /// [`Redactor`]: a secret in a format no rule knows, or split by plain spaces, stays.
 pub fn one_line_redacted(text: &str, redactor: &Redactor) -> String {
+    let as_written = redactor.redact_text(text).value;
+    agreed(
+        &flat_redacted(text, redactor),
+        &flat_redacted(&as_written, redactor),
+    )
+}
+
+/// `text` on one line, then redacted. A secret can also be split by a line break or a control
+/// character, so the line is redacted again with those breaks left out; where the two results
+/// differ, a secret may touch a break.
+fn flat_redacted(text: &str, redactor: &Redactor) -> String {
     // The rules read a tab like a space, so it can stand for a break.
     let line = flat(text, '\t');
     let shown = redactor.redact_text(&line).value;
@@ -146,7 +157,13 @@ pub fn one_line_redacted(text: &str, redactor: &Redactor) -> String {
         return shown;
     }
     let joined = redactor.redact_text(&line.replace('\t', "")).value;
-    let mut rest = joined.chars();
+    agreed(&shown, &joined)
+}
+
+/// `shown` up to where `other` differs, then a marker. A tab of `shown` is a break that `other`
+/// does not have; it becomes a space.
+fn agreed(shown: &str, other: &str) -> String {
+    let mut rest = other.chars();
     let mut out = String::with_capacity(shown.len());
     for c in shown.chars() {
         if c == '\t' {
@@ -154,6 +171,13 @@ pub fn one_line_redacted(text: &str, redactor: &Redactor) -> String {
         } else if rest.next() == Some(c) {
             out.push(c);
         } else {
+            // Two different markers: no half of one stays in front of the new one.
+            if let Some(at) = out
+                .rfind("[REDACTED")
+                .filter(|at| !out[*at..].contains(']'))
+            {
+                out.truncate(at);
+            }
             return out + "[REDACTED]";
         }
     }
@@ -191,9 +215,10 @@ fn reason_name(reason: InterruptionReason) -> String {
 /// Human interventions, each counted once:
 ///
 /// * `session.prompt_submitted` with `origin: user` after the first prompt AgentDock sent
-///   (`origin: orchestrator`, or `handoff` for a session that starts from a summary).
-///   A send-back the user ordered (T27 / T38) is recognized by its user prompt and is that one
-///   intervention;
+///   (`origin: orchestrator`, or `handoff` for a session that starts from a summary);
+/// * a send-back the user ordered (T27 / T38). Its state change and its prompt are the
+///   orchestrator's, as for an automatic one; the user's note (`session.summary_recorded`,
+///   `user_written`) written right before the state change tells them apart;
 /// * `approval.resolved` with actor `user`;
 /// * `task.state_changed` with actor `user`, except the acceptances T28, T29 and T39 (counted in
 ///   `acceptances`) and T17–T19, which the backend writes for the same click as the
@@ -236,6 +261,7 @@ pub fn task_metrics(events: &[(EventEnvelope, EventBody)]) -> Option<TaskMetrics
     let mut active_since: Option<Timestamp> = None;
     let mut before_recovery = first.occurred_at;
     let mut agentdock_prompted = false;
+    let mut user_note = false;
     let mut host_crashed = false;
     let mut local_checks: BTreeSet<&str> = BTreeSet::new();
     let mut local_check_failed = false;
@@ -304,7 +330,13 @@ pub fn task_metrics(events: &[(EventEnvelope, EventBody)]) -> Option<TaskMetrics
                         _ if p.trigger == TaskTrigger::ApprovalResolved => {}
                         _ => m.human_interventions += 1,
                     }
+                } else if user_note && matches!((p.from, p.to), (S::Review | S::Ci, S::Running)) {
+                    m.human_interventions += 1;
                 }
+                user_note = false;
+            }
+            EventBody::SessionSummaryRecorded(p) => {
+                user_note |= p.source == SummarySource::UserWritten;
             }
             EventBody::SessionPromptSubmitted(p) => match p.origin {
                 PromptOrigin::Orchestrator | PromptOrigin::Handoff => agentdock_prompted = true,
@@ -899,6 +931,16 @@ mod tests {
     }
 
     #[test]
+    fn a_state_change_right_before_a_crash_ends_the_active_time() {
+        let mut ev = started();
+        ev.push(verify(10));
+        ev.push(interrupted(500, "recovery", "verifying", "host_crashed"));
+        let m = metrics(ev);
+        assert_eq!(m.active_intervals, [(at(1), at(10))]);
+        assert_eq!(m.active_ms, 9 * MIN);
+    }
+
+    #[test]
     fn a_clock_that_goes_backwards_clamps_to_zero() {
         let mut ev = started();
         ev.push(verify(1));
@@ -984,6 +1026,80 @@ mod tests {
             prompt(7, "handoff"),
         ]);
         assert_eq!(metrics(ev).human_interventions, 0);
+    }
+
+    fn summary(minute: u32, actor: &str, source: &str, purpose: &str) -> EventEnvelope {
+        let p = json!({"summary_id": "sum_01JDQ001000000000000000001", "source": source,
+            "purpose": purpose, "through_seq": 1, "content": {"text": "x"}});
+        raw(minute, actor, S1, "session.summary_recorded", p)
+    }
+
+    #[test]
+    fn a_send_back_counts_only_when_the_user_ordered_it() {
+        let back = |minute: u32| {
+            mv(
+                minute,
+                "orchestrator",
+                "review",
+                "running",
+                "review_blocking_findings",
+            )
+        };
+        let verdict =
+            |minute: u32| summary(minute, "orchestrator", "agent_generated", "completion");
+        let note = |minute: u32| summary(minute, "user", "user_written", "handoff");
+        let mut ev = started();
+        ev.extend([prompt(2, "orchestrator"), verify(3), checks_passed(4)]);
+        ev.extend([verdict(5), back(5), prompt(5, "orchestrator")]);
+        assert_eq!(metrics(ev.clone()).human_interventions, 0, "automatic");
+        ev.extend([verify(6), checks_passed(7)]);
+        ev.extend([verdict(8), note(9), back(9), prompt(9, "orchestrator")]);
+        assert_eq!(metrics(ev.clone()).human_interventions, 1, "ordered");
+        ev.extend([verify(10), checks_passed(11)]);
+        ev.extend([verdict(12), back(12), prompt(12, "handoff")]);
+        let m = metrics(ev);
+        assert_eq!(m.human_interventions, 1, "the note is of an earlier one");
+        assert_eq!(m.repair_rounds_review, 3);
+    }
+
+    #[test]
+    fn a_send_back_from_ci_counts_like_one_from_review() {
+        let run = |with_note: bool| {
+            let mut ev = started();
+            ev.extend([verify(3), checks_passed(4)]);
+            ev.extend([
+                mv(5, "user", "review", "pr", "review_passed"),
+                mv(6, "integration", "pr", "ci", "pr_published"),
+            ]);
+            if with_note {
+                ev.push(summary(7, "user", "user_written", "handoff"));
+            }
+            ev.push(mv(7, "orchestrator", "ci", "running", "ci_failed"));
+            metrics(ev).human_interventions
+        };
+        assert_eq!((run(false), run(true)), (0, 1));
+    }
+
+    #[test]
+    fn a_user_note_that_sends_nothing_back_is_not_counted() {
+        let note = || summary(3, "user", "user_written", "handoff");
+        let mut ev = started();
+        ev.extend([note(), verify(4), checks_passed(5)]);
+        ev.push(mv(
+            6,
+            "orchestrator",
+            "review",
+            "running",
+            "review_blocking_findings",
+        ));
+        assert_eq!(metrics(ev).human_interventions, 0);
+        let mut ev = started();
+        ev.extend([
+            interrupted(3, "adapter", "running", "process_crashed"),
+            note(),
+            mv(4, "user", "interrupted", "queued", "resume_requested"),
+        ]);
+        assert_eq!(metrics(ev).human_interventions, 1, "the resume click");
     }
 
     #[test]
@@ -1497,6 +1613,73 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A hidden character is the only boundary in front of the header name or `Bearer`.
+    #[test]
+    fn a_secret_behind_a_hidden_character_is_redacted() {
+        let r = Redactor::new(&[], &[]);
+        for c in ['\u{200B}', '\u{AD}', '\u{202E}', '\u{FEFF}', '\u{E0041}'] {
+            for (text, want) in [
+                (
+                    format!("fix x{c}Authorization: Basic dXNlcjpwYXNzd29yZA=="),
+                    "fix xAuthorization: [REDACTED]",
+                ),
+                (
+                    format!("fix x{c}Bearer dXNlcjpwYXNz"),
+                    "fix xBearer [REDACTED]",
+                ),
+            ] {
+                assert_eq!(one_line_redacted(&text, &r), want, "{c:?}");
+            }
+        }
+    }
+
+    /// Each half matches a rule of its own, so redacting only the text as written would leave the
+    /// other half.
+    #[test]
+    fn the_rest_of_a_secret_that_was_half_redacted_is_not_shown() {
+        let r = Redactor::new(&["tenant-0123456789".to_owned()], &[]);
+        for c in ['\u{200B}', '\n', '\u{1B}'] {
+            for text in [
+                format!("fix github_pat_{}{c}tail4567 now", "A1".repeat(15)),
+                format!("fix Bearer tenant-01{c}23456789 now"),
+            ] {
+                let line = one_line_redacted(&text, &r);
+                assert!(line.contains("[REDACTED"), "{c:?} {line}");
+                for piece in ["A1A1", "tail", "tenant", "2345"] {
+                    assert!(!line.contains(piece), "{c:?} {piece}: {line}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_known_secret_with_line_breaks_or_double_spaces_is_redacted() {
+        let r = Redactor::new(
+            &["first-line\r\nsecond-line".into(), "two  words".into()],
+            &[],
+        );
+        for (text, leaks) in [
+            ("a first-line\r\nsecond-line b", ["first", "second"]),
+            ("a two  words b", ["two", "words"]),
+        ] {
+            let line = one_line_redacted(text, &r);
+            assert_eq!(line, "a [REDACTED]");
+            assert!(leaks.iter().all(|l| !line.contains(l)), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_line_never_shows_half_a_marker() {
+        assert_eq!(
+            agreed("a [REDACTED:api_key] b", "a [REDACTED:auth_header] b"),
+            "a [REDACTED]"
+        );
+        assert_eq!(
+            agreed("a [REDACTED:api_key]b", "a [REDACTED:api_key]c"),
+            "a [REDACTED:api_key][REDACTED]"
+        );
     }
 
     #[test]

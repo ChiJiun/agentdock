@@ -9,7 +9,7 @@ Issue: [#51](https://github.com/ChiJiun/agentdock/issues/51) (release gate 8 and
 1. Use AgentDock for real work, one task per objective. Keep your previous tools installed as a fallback.
 2. Copy [log-template.md](log-template.md) to a folder outside every repository and add one line per task while you still remember it.
 3. Settings → Dogfood shows the current numbers. **Export** writes one row per task as Markdown or CSV. The proposed file is in your Documents folder; a path inside a Git repository or a project folder asks once more, because the file holds task objectives. An existing file is never overwritten.
-4. Read the exported file before you share it. Known secret formats are masked, but an objective can hold private text that no rule knows. Where a line break may split a secret, the objective ends with `[REDACTED]`. In a CSV, a `'` in front of a formula character (also after `;` or a comma) keeps a spreadsheet from running it.
+4. Read the exported file before you share it. Known secret formats are masked, but an objective can hold private text that no rule knows. Where a line break or an invisible character may split or hide a secret, the objective ends with `[REDACTED]`. In a CSV, a `'` in front of a formula character (also after `;` or a comma) keeps a spreadsheet from running it.
 5. Gate 8 needs 10 tasks with the mix below. The self-hosting gate needs 20 to 30 tasks with completion time, human intervention, failure rate and recovery success rate.
 
 ## What counts as a real development task
@@ -27,7 +27,7 @@ Each of these counts as 1:
 Special cases:
 
 - An approval you answer also moves the task on (T17, T18 or T19). It was one click, so it counts once.
-- Sending the work back from review (T27) or CI (T38) counts through the prompt of yours that goes with it.
+- Sending the work back from review (T27) or CI (T38) counts as 1 when you ask for it. The log records the move and the prompt as AgentDock's in both cases; the app recognizes yours by the note you wrote, which is stored right before the move. When a blocking review or a failed CI sends the work back by itself, nothing is counted.
 - Cancelling a task while an approval is waiting is recorded as two actions, the withdrawn approval and the cancel, and counts as 2.
 - Creating the task (T1) does not count. The expected acceptance clicks (T28, T29, T39) are counted separately as acceptances.
 - A pause while the task is still preparing is recorded by the orchestrator, not by you, so it is not counted.
