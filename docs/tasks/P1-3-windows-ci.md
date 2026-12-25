@@ -15,6 +15,8 @@ Goals:
 - `deny.toml` (licenses, advisories, sources, bans).
 - `docs/dev/linux-vm-setup.md` and `docs/dev/windows-setup.md`.
 
+**Status (2026-12-24):** the three jobs exist, but the Tauri debug build and the two-launch smoke of `rust-windows` (§4) were never added: `.github/workflows/rust.yml` still has the `TODO(P1-2 follow-up PR)` line. Only the release workflow starts the installed app, once. A separate PR adds the two-launch smoke; until then this packet does not prove that part of G1.
+
 Non-goals:
 
 - **Do not modify** `.github/workflows/frontend.yml` (its job `check` is the required check of the "Protect main" ruleset, #55; renaming or splitting it blocks merging).
