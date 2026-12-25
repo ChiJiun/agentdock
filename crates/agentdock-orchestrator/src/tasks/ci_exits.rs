@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use agentdock_core::redact::Redactor;
-use agentdock_core::{ActorKind, OperationKind, OperationState, TaskId, TaskState, TaskTrigger};
+use agentdock_core::{ActorKind, TaskId, TaskState, TaskTrigger};
 use agentdock_store::{Store, TaskRow, Tx};
 
 use super::ci_phase::CiStatus;
@@ -23,7 +23,7 @@ use super::repair::{
 use super::review_events::write_note;
 use super::review_exits::{coding_session, stored_note, SendBack};
 use super::stop::{stop_reason, Round};
-use super::store_sink::{ci_round, end_ci_checks};
+use super::store_sink::{ci_round, end_ci_checks, known_ci_checks};
 use super::{
     blocking, change, run_tx, transition, valid_text, PhaseExit, TaskError, TaskFailureCode,
     TaskService,
@@ -57,8 +57,9 @@ pub(super) fn stored_ci_send_back(
 }
 
 /// Whether the user may give the task up now (T36): it is in `pr`, no operation has an unknown
-/// outcome, and the latest push or pull request creation failed. `failed` has no exit for a task
-/// whose operation still waits for "Check result", so that is refused before anything else.
+/// outcome, and the latest push or pull request creation of this PR round failed. `failed` has no
+/// exit for a task whose operation still waits for "Check result", so that is refused before
+/// anything else.
 pub(super) fn may_give_up(tx: &Tx<'_>, row: &TaskRow) -> Result<(), TaskError> {
     if row.state != TaskState::Pr {
         return Err(TaskError::Transition(format!(
@@ -69,25 +70,42 @@ pub(super) fn may_give_up(tx: &Tx<'_>, row: &TaskRow) -> Result<(), TaskError> {
     if !publish_basis(tx, &row.id)?.open.is_empty() {
         return Err(TaskError::OperationUnreconciled);
     }
-    let latest = tx
-        .operations_of(&row.id)?
-        .into_iter()
-        .rfind(|o| matches!(o.kind, OperationKind::GitPush | OperationKind::PrCreate));
-    match latest {
-        Some(o) if o.state == OperationState::Failed => Ok(()),
-        _ => Err(TaskError::Transition(
-            "the latest push or pull request creation did not fail".into(),
-        )),
+    let latest_failed: bool = tx
+        .sql()
+        .query_row(
+            "SELECT COALESCE((SELECT state = 'failed' FROM operations \
+             WHERE task_id = ?1 AND kind IN ('git_push', 'pr_create') \
+             AND recorded_seq > (SELECT pr_round_start_seq FROM tasks WHERE task_id = ?1) \
+             ORDER BY recorded_seq DESC LIMIT 1), 0)",
+            [row.id.as_str()],
+            |r| r.get(0),
+        )
+        .map_err(agentdock_store::Error::Sqlite)?;
+    if latest_failed {
+        return Ok(());
     }
+    Err(TaskError::Transition(
+        "the latest push or pull request creation of this round did not fail".into(),
+    ))
+}
+
+/// What a failed CI leads to ([`TaskService::after_ci_failure`]).
+enum AfterFailure {
+    /// The stay is over, or a check runs again: a later poll decides.
+    Wait,
+    NotRecorded,
+    SendBack(SendBack),
+    Stop(String),
 }
 
 impl TaskService {
     /// T39 (actor `user`): completes a task whose CI is green. Reads GitHub once more first: the
-    /// store does not have a check that went from passed to failed between two polls, because
-    /// nothing is recorded for a run that already ended. Refused with nothing written, cancelled
-    /// or closed when that read is not `Success` (`CiNotAccepted`; also when GitHub cannot be read)
-    /// or when a check run recorded in this stay did not pass. The read itself records checks and
-    /// can send the task back (T38), like any other poll. Nothing is merged.
+    /// store does not have what changed since the last poll, nor a check that went from passed to
+    /// cancelled, because only a failure is recorded for a run that already ended. Refused with
+    /// nothing written, cancelled or closed when that read is not `Success` (`CiNotAccepted`; also
+    /// when GitHub cannot be read) or when a check run recorded in this stay did not pass. The read
+    /// itself records checks and can send the task back (T38), like any other poll. Nothing is
+    /// merged.
     pub async fn accept_ci(&self, task: &TaskId) -> Result<(), TaskError> {
         let poll = self.poll_ci(task).await?;
         if poll.status != CiStatus::Success {
@@ -145,7 +163,8 @@ impl TaskService {
     }
 
     /// After a poll that wants a repair, in the stay in `ci` that began at `round`: T38, or T42
-    /// when the repair loop stops. Does nothing when that stay is over or no failed check of it is
+    /// when the repair loop stops. Does nothing when that stay is over, when one of its checks is
+    /// recorded as running (it was started again after the poll) or when no failed check of it is
     /// recorded; the prompt runs in the background. Never under the task lock.
     pub(super) async fn after_ci_failure(
         &self,
@@ -159,11 +178,17 @@ impl TaskService {
         let decided = blocking(move || {
             run_tx(&store, |tx| {
                 if ci_round(tx, &id)? != Some(round) {
-                    return Ok(None);
+                    return Ok(AfterFailure::Wait);
+                }
+                if known_ci_checks(tx, &id, round)?
+                    .values()
+                    .any(|k| !k.finished)
+                {
+                    return Ok(AfterFailure::Wait);
                 }
                 let failed = failed_ci_checks(tx, &id, round, i64::MAX)?;
                 if failed.is_empty() {
-                    return Ok(None);
+                    return Ok(AfterFailure::NotRecorded);
                 }
                 let failing: BTreeSet<String> = failed.iter().map(|f| f.name.clone()).collect();
                 let mut history = round_history(tx, &id)?;
@@ -179,21 +204,25 @@ impl TaskService {
                 });
                 if let Some(reason) = stop_reason(&history, max) {
                     let what = "the same CI checks failed";
-                    return Ok(Some(Err(stop_message(reason, max, what, &failing))));
+                    let message = stop_message(reason, max, what, &failing);
+                    return Ok(AfterFailure::Stop(message));
                 }
                 let body = ci_section(&redactor, None, &failed);
                 let round = write_send_back(tx, &store, &id)?;
-                Ok(Some(Ok(SendBack { round, body })))
+                Ok(AfterFailure::SendBack(SendBack { round, body }))
             })
         })
         .await?;
         match decided {
-            None => {}
-            Some(Ok(back)) => {
+            AfterFailure::Wait => {}
+            AfterFailure::NotRecorded => {
+                tracing::warn!(task_id = %task.as_str(), "CI failed but no failed check is recorded; not sent back");
+            }
+            AfterFailure::SendBack(back) => {
                 drop(guard);
                 self.deliver_in_background(task, back);
             }
-            Some(Err(message)) => {
+            AfterFailure::Stop(message) => {
                 let exit = PhaseExit::Fail {
                     failure: self.failure(TaskFailureCode::RepairLimit, &message),
                     launch: None,

@@ -256,6 +256,7 @@ fn sink_writes_a_batch_in_one_transaction() {
         KnownCheck {
             check_id: CheckId::generate(),
             finished: false,
+            failed: false,
         },
     )]);
     let finish = CiEventPlan::Finish {
@@ -1519,6 +1520,31 @@ async fn a_running_check_that_github_skipped_ends() {
     cancelled(&fx).await;
 }
 
+/// A check recorded as running that GitHub no longer lists: the store would refuse T39 for good
+/// while GitHub says success.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_check_that_github_no_longer_lists_ends() {
+    let fx = PrFx::published("ci-vanished").await;
+    let both = checks(&[("ci", "build", "pass"), ("ci", "docs", "pending")]);
+    let fx = enter_ci(fx, TaskTestHooks::default(), vec![open_at(&sha(1)), both]).await;
+    wait_watch(&fx, CiWatchState::Polling, CiStatus::Pending).await;
+    let build = || state_of("ci / build", CheckState::Passed);
+    let running = state_of("ci / docs", CheckState::Running);
+    assert_eq!(ci_states(&fx), [build(), running]);
+
+    let green = checks(&[("ci", "build", "pass")]);
+    fx.script(vec![open_at(&sha(1)), green]);
+    not_accepted(&fx, ActionReason::EarlierFailure).await;
+    let ended = state_of("ci / docs", CheckState::Cancelled);
+    assert_eq!(ci_states(&fx), [build(), ended]);
+
+    fx.svc().pause(&fx.task).await.unwrap();
+    resumed_into_ci(&fx).await;
+    fx.svc().accept_ci(&fx.task).await.unwrap();
+    assert_eq!(fx.state(), TaskState::Completed);
+    assert_replays(&fx.store);
+}
+
 /// Names and links come from whoever can change a workflow of the repository.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn secrets_in_check_names_and_links_are_not_stored() {
@@ -1744,22 +1770,53 @@ async fn check_again_sends_a_failed_ci_back() {
     cancelled(&fx).await;
 }
 
-/// GitHub says "failed" of a check that is recorded as passed (a rerun between two reads): no
-/// failure is recorded that the prompt could hand over, so the user decides.
+/// A commit status such as `codecov/patch` goes from passed to failed without a pending.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_failure_that_is_not_recorded_does_not_send_back() {
-    let fx = PrFx::published("ci-back-unrecorded").await;
-    let rows = checks(&[("ci", "build", "pass")]);
-    let fx = enter_ci(fx, every(20), vec![open_at(&sha(1)), rows]).await;
-    wait_watch(&fx, CiWatchState::Polling, CiStatus::Success).await;
-    fx.script(vec![open_at(&sha(1)), checks(&[("ci", "build", "fail")])]);
-    let failed = CiStatus::Failure {
-        failed: vec!["ci / build".into()],
+async fn a_passed_check_that_fails_later_sends_back() {
+    let status = "codecov/patch";
+    let green = checks(&[("", status, "pass"), ("ci", "docs", "pending")]);
+    let fx = ci_with_agent("ci-back-status", Opts::default(), green).await;
+    wait_until("both checks", || ci_rows(&fx).len() == 2).await;
+    let red = |docs| checks(&[("", status, "fail"), ("ci", "docs", docs)]);
+    fx.script(vec![open_at(&sha(1)), red("pending")]);
+    wait_until("the failure", || ci_rows(&fx).len() == 3).await;
+    fx.wait_gh_calls(fx.gh_paths().len() + 6).await;
+    let states = |docs| {
+        [
+            state_of("ci / docs", docs),
+            state_of(status, CheckState::Passed),
+            state_of(status, CheckState::Failed),
+        ]
     };
-    wait_watch(&fx, CiWatchState::Polling, failed).await;
+    assert_eq!(ci_states(&fx), states(CheckState::Running), "one new run");
+    assert!(t38s(&fx).is_empty(), "docs is still pending");
+
+    fx.script(vec![open_at(&sha(1)), red("pass")]);
+    wait_t38s(&fx, 1).await;
+    let text = prompt_text(&prompt(&fx, 1).await);
+    let listed = format!("\n- {status}\n  {CHECK_LINK}\n\n");
+    assert!(text.contains(&listed), "{text}");
+    assert_eq!(ci_states(&fx), states(CheckState::Passed));
+    cancelled(&fx).await;
+}
+
+/// `push` and `pull_request` both ran the workflow, and concurrency cancelled the first run: the
+/// label is recorded as cancelled while the second run goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failure_after_a_cancelled_row_of_the_same_label_sends_back() {
+    let fx = PrFx::published("ci-back-twin").await;
+    let rows = |second| checks(&[("ci", "build", "cancel"), ("ci", "build", second)]);
+    let fx = enter_ci(fx, every(20), vec![open_at(&sha(1)), rows("pending")]).await;
+    let cancel = || state_of("ci / build", CheckState::Cancelled);
+    wait_until("the cancelled row", || ci_states(&fx) == [cancel()]).await;
     fx.wait_gh_calls(fx.gh_paths().len() + 6).await;
     assert!(t38s(&fx).is_empty());
-    assert_eq!(fx.state(), TaskState::Ci);
+
+    fx.script(vec![open_at(&sha(1)), rows("fail")]);
+    wait_t38s(&fx, 1).await;
+    let failed = state_of("ci / build", CheckState::Failed);
+    assert_eq!(ci_states(&fx), [cancel(), failed]);
+    cancelled(&fx).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2181,8 +2238,8 @@ async fn accept_reads_github_again() {
     assert_replays(&fx.store);
 }
 
-/// A check went from passed to failed between two polls (rerun on GitHub). Nothing is recorded for
-/// a run that already ended, so the store alone would let the user complete the task.
+/// A check went from passed to cancelled between two polls (rerun on GitHub). That is not recorded
+/// for a run that already ended, so the store alone would let the user complete the task.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn accept_sees_a_failure_that_the_store_does_not_have() {
     let fx = PrFx::published("accept-flip").await;
@@ -2191,7 +2248,7 @@ async fn accept_sees_a_failure_that_the_store_does_not_have() {
     wait_watch(&fx, CiWatchState::Polling, CiStatus::Success).await;
     assert_eq!(accept_refused(&fx), None);
 
-    fx.script(vec![open_at(&sha(1)), checks(&[("ci", "build", "fail")])]);
+    fx.script(vec![open_at(&sha(1)), checks(&[("ci", "build", "cancel")])]);
     let before = head_seq(&fx);
     not_accepted(&fx, ActionReason::CiFailed).await;
     let passed = [state_of("ci / build", CheckState::Passed)];
@@ -2242,6 +2299,42 @@ async fn accept_needs_the_pushed_head_and_a_readable_github() {
     assert_eq!(head_seq(&fx), before);
 
     fx.script(vec![open_at(&sha(1)), green]);
+    fx.svc().accept_ci(&fx.task).await.unwrap();
+    assert_eq!(fx.state(), TaskState::Completed);
+}
+
+/// The read of GitHub was green for the stay before: it says nothing about this one, although its
+/// checks passed too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn accept_of_an_earlier_stay_is_refused() {
+    let fx = PrFx::published("accept-late").await;
+    let green = checks(&[("ci", "build", "pass")]);
+    let rules = vec![
+        open_at(&sha(1)),
+        times(1, green.clone()),
+        held(green.clone(), CI_ANSWER),
+    ];
+    let fx = enter_ci(fx, TaskTestHooks::default(), rules).await;
+    wait_watch(&fx, CiWatchState::Polling, CiStatus::Success).await;
+    let calls = fx.gh_paths().len();
+    let accepting = {
+        let (svc, task) = (fx.svc().clone(), fx.task.clone());
+        tokio::spawn(async move { svc.accept_ci(&task).await })
+    };
+    fx.wait_gh_calls(calls + 2).await;
+    fx.svc().pause(&fx.task).await.unwrap();
+    fx.script(vec![open_at(&sha(1)), green]);
+    resumed_into_ci(&fx).await;
+    let passed = || state_of("ci / build", CheckState::Passed);
+    wait_until("the new stay", || ci_states(&fx) == [passed(), passed()]).await;
+
+    fx.let_through(CI_ANSWER);
+    let refused = accepting.await.unwrap();
+    assert!(
+        matches!(refused, Err(TaskError::Transition(_))),
+        "{refused:?}"
+    );
+    assert_eq!((fx.state(), t39(&fx)), (TaskState::Ci, None));
     fx.svc().accept_ci(&fx.task).await.unwrap();
     assert_eq!(fx.state(), TaskState::Completed);
 }
@@ -2365,6 +2458,25 @@ async fn give_up_needs_a_failed_latest_publish() {
     assert_eq!(gate(&fx).await.unwrap(), Ok(()));
     wait_watch(&fx, CiWatchState::Polling, CiStatus::NoChecks).await;
     transition(give_up_refused(&fx).await);
+    assert_replays(&fx.store);
+}
+
+/// A failure of the round before says nothing about this one, in which nothing was tried yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn give_up_ignores_a_failure_of_an_earlier_round() {
+    let fx = PrFx::published("give-up-round").await;
+    let target = json!({ "description": "create PR", "ref": fx.branch, "base": "develop" });
+    failed_operation(&fx, OperationKind::PrCreate, target).await;
+    assert!(status(&fx).await.can_give_up);
+    fx.move_to(TaskState::Pr, TaskState::Ci, TaskTrigger::PrPublished);
+    fx.sent_back_to_pr();
+    let refused = give_up_refused(&fx).await;
+    assert!(matches!(refused, TaskError::Transition(_)), "{refused:?}");
+
+    failed_operation(&fx, OperationKind::GitPush, fx.push_target(&sha(2))).await;
+    assert!(status(&fx).await.can_give_up);
+    fx.svc().fail_pr(&fx.task).await.unwrap();
+    assert_eq!(fx.state(), TaskState::Failed);
     assert_replays(&fx.store);
 }
 
@@ -2571,6 +2683,29 @@ async fn status_does_not_show_the_watch_of_an_earlier_stay() {
     };
     assert_eq!(view.phase.phase, unread);
     assert_eq!(view.pushed_sha, Some(sha(2)));
+}
+
+/// The link of a check is that of its run in this stay, not of the run before the pause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_links_the_checks_of_this_stay() {
+    let fx = PrFx::published("status-links").await;
+    let green = checks(&[("ci", "build", "pass")]);
+    let fx = enter_ci(fx, TaskTestHooks::default(), vec![open_at(&sha(1)), green]).await;
+    wait_watch(&fx, CiWatchState::Polling, CiStatus::Success).await;
+    fx.svc().pause(&fx.task).await.unwrap();
+    let link = "https://github.com/o/r/actions/runs/8";
+    let mut again = checks(&[("ci", "build", "pass")]);
+    let rows = again["stdout"].as_str().unwrap().replace(CHECK_LINK, link);
+    again["stdout"] = json!(rows);
+    fx.script(vec![open_at(&sha(1)), again]);
+    resumed_into_ci(&fx).await;
+    wait_until("the new stay", || ci_rows(&fx).len() == 2).await;
+
+    let PhaseView::Ci { checks, .. } = status(&fx).await.phase.phase else {
+        panic!("not in ci")
+    };
+    let urls: Vec<_> = checks.iter().map(|c| c.url.as_deref()).collect();
+    assert_eq!(urls, [Some(link)]);
 }
 
 // ---- the publish gate and reconciled operations -------------------------------------------------

@@ -6,6 +6,7 @@
 //! repair-limit failure, head-change stop, and user acceptance through
 //! `check_task_transition`.
 
+use agentdock_core::payload::check::CheckFinishState;
 use agentdock_core::payload::common::Failure;
 use agentdock_core::transitions::TaskFacts;
 use agentdock_core::{CheckId, TaskState, Timestamp};
@@ -56,8 +57,8 @@ impl PrCiFlow {
         self.ci.record_started(key, check_id);
     }
 
-    pub fn record_check_finished(&mut self, key: &str) {
-        self.ci.record_finished(key);
+    pub fn record_check_finished(&mut self, key: &str, state: CheckFinishState) {
+        self.ci.record_finished(key, state);
     }
 
     /// Rolls back both repair ledgers after a refused repair append, so
