@@ -134,6 +134,9 @@ export function freeId(saved: AdapterConfig[], id: string): string {
   }
 }
 
+/** Rust's `forbidden_option`: an option whose name (the part before any "=") contains "dangerously". */
+const FORBIDDEN_OPTION = /^-[^=]*dangerously/iu;
+
 const isAntigravityId = (id: string) => /^antigravity(-\d+)?$/u.test(id);
 
 /**
@@ -145,16 +148,17 @@ const directLaunch = (launch: Launch): Launch =>
 
 /**
  * The entry changed so that `AdapterConfig::check_launch_rules` accepts it (P3-12; Rust checks it again),
- * except a `node_script` one that names no agy to start: see `canFix`.
+ * except a `node_script` one that names no agy to start, or whose script is itself a forbidden option: see `canFix`.
  * It never sets `terms_ack_version`: only the user's own confirmation does.
  */
 export function fixEntry(config: AdapterConfig, saved: AdapterConfig[], needsBuiltin: boolean): AdapterConfig {
   const id = needsBuiltin && !isAntigravityId(config.id) ? freeId(saved, 'antigravity') : config.id;
-  if (!isAntigravityId(id)) return { ...config, id, args: config.args.filter(arg => !/^-[^=]*dangerously/iu.test(arg)) };
+  if (!isAntigravityId(id)) return { ...config, id, args: config.args.filter(arg => !FORBIDDEN_OPTION.test(arg)) };
   return { ...config, id, launch: directLaunch(config.launch), args: ['acp'], permission_mode: 'default' };
 }
 
-const canFix = (fixed: AdapterConfig) => !isAntigravityId(fixed.id) || fixed.launch.type === 'executable';
+const canFix = (fixed: AdapterConfig) => isAntigravityId(fixed.id) ? fixed.launch.type === 'executable'
+  : !(fixed.launch.type === 'node_script' && FORBIDDEN_OPTION.test(fixed.launch.script));
 
 /**
  * The detected Node script that replaces a saved `.cmd` shim: same package (same id base) installed
