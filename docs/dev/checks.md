@@ -1,6 +1,6 @@
 # Local checks (`checks.json`)
 
-> **繁中摘要**：AgentDock 只執行你自己寫在 app data 目錄 `checks.json` 的 check（例如 `cargo test`、`npm test`），**不會**從 repo 或 worktree 讀設定（agent 可以改 worktree 裡的任何檔案）。每個 check 是「絕對路徑的執行檔＋參數陣列」，不經 shell；結果只看 exit code 與 runner 自己的觀察（逾時、取消、執行期間 HEAD 被改）。Windows 上的 `npm` 是 `npm.cmd`，會被拒絕，請改寫成 `node.exe` 加 `npm-cli.js`。設定畫面在 alpha 之後才有，alpha 先手寫 JSON。
+> **繁中摘要**：AgentDock 只執行你自己寫在 app data 目錄 `checks.json` 的 check（例如 `cargo test`、`npm test`），**不會**從 repo 或 worktree 讀設定（agent 可以改 worktree 裡的任何檔案）。每個 check 是「絕對路徑的執行檔＋參數陣列」，不經 shell；結果只看 exit code 與 runner 自己的觀察（逾時、取消、執行期間 HEAD 被改）。Windows 上的 `npm` 是 `npm.cmd`，會被拒絕，請改寫成 `node.exe` 加 `npm-cli.js`。從 `v0.1.0-alpha.2` 起可以在「設定 → 檢查」編輯；`cwd` 與 `extra_env` 仍要在這個檔案裡改。
 
 The controlled check runner (P6-1, issue #10) runs only the checks **you** configured. Agent output such as "all tests passed" is never a check result (UX-67).
 
