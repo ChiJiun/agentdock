@@ -11,7 +11,7 @@
 
 use agentdock_core::{ApprovalId, ApprovalSource, PolicyClass, Sha256Hex, TaskId, Timestamp};
 use agentdock_orchestrator::{
-    ApprovalError, PendingApproval, ReportedChange, Segment, UserDecision,
+    ApprovalError, PendingApproval, ReportedChange, Revealed, Segment, UserDecision,
 };
 use serde::{Deserialize, Serialize};
 
@@ -193,6 +193,16 @@ impl std::fmt::Debug for ApprovalRevealView {
     }
 }
 
+impl From<Revealed> for ApprovalRevealView {
+    fn from(r: Revealed) -> Self {
+        ApprovalRevealView {
+            command: r.command,
+            locations: r.locations,
+            reported: r.reported,
+        }
+    }
+}
+
 fn approval_error(err: ApprovalError) -> IpcError {
     let message = match &err {
         // The store's text may name internal details; the code says enough.
@@ -292,16 +302,12 @@ pub(crate) async fn approval_reveal_in(
     let task = task_id(&task)?;
     let approval =
         ApprovalId::parse(&approval).map_err(|_| approval_error(ApprovalError::NotFound))?;
-    let r = ready
+    ready
         .approvals
         .reveal(&task, &approval)
         .await
-        .map_err(approval_error)?;
-    Ok(ApprovalRevealView {
-        command: r.command,
-        locations: r.locations,
-        reported: r.reported,
-    })
+        .map(ApprovalRevealView::from)
+        .map_err(approval_error)
 }
 
 #[cfg(test)]
@@ -469,6 +475,56 @@ mod tests {
             ..view
         };
         assert!(!format!("{shown:?}").contains("s3cr3t"), "{shown:?}");
+    }
+
+    /// The view and the reveal say what the service says, field by field.
+    #[test]
+    fn the_report_reaches_the_ipc_views() {
+        let text = |t: &str| vec![Segment::Text { text: t.into() }];
+        let task = TaskId::generate();
+        let view = |reported_more, changes_unseen| {
+            let pending = PendingApproval {
+                approval_id: ApprovalId::generate(),
+                source: ApprovalSource::AcpPermission,
+                operation_kind: "tool_call".into(),
+                classified_kind: Some(PolicyClass::WorkspaceEdit),
+                title: "Edit files".into(),
+                command: None,
+                command_truncated: false,
+                command_redacted: false,
+                locations: vec![text("old.rs")],
+                locations_redacted: false,
+                reported_changes: vec![ReportedChange {
+                    path: text("new.rs"),
+                    effect: ReportedEffect::Edited,
+                    listed: false,
+                }],
+                reported_more,
+                changes_unseen,
+                marker_lookalike: false,
+                incomplete: false,
+                agent_review: None,
+                operation_fingerprint: Sha256Hex::parse(&fingerprint()).unwrap(),
+                expires_at: None,
+                user_only: false,
+            };
+            let changes = pending.reported_changes.clone();
+            let view = ApprovalView::of(&task, pending);
+            assert_eq!(view.reported_changes, changes);
+            assert_eq!(view.locations, [text("old.rs")]);
+            (view.reported_more, view.changes_unseen)
+        };
+        for flags in [(false, false), (true, false), (false, true)] {
+            assert_eq!(view(flags.0, flags.1), flags);
+        }
+        let reveal = ApprovalRevealView::from(Revealed {
+            command: Some("ls".into()),
+            locations: vec!["old.rs".into()],
+            reported: vec!["new.rs".into()],
+        });
+        assert_eq!(reveal.command.as_deref(), Some("ls"));
+        assert_eq!(reveal.locations, ["old.rs"]);
+        assert_eq!(reveal.reported, ["new.rs"]);
     }
 
     /// The reveal shape; its `Debug` never prints the unredacted input.

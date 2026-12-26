@@ -454,6 +454,19 @@ describe('ApprovalCard', () => {
     expect(plain.querySelector('.approval-reported-more')).toBeNull();
   });
 
+  it('a_cut_report_does_not_say_that_a_path_was_not_reported', () => {
+    for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
+      for (const [reported_more, key] of [[true, 'approval.reported.not_kept'], [false, 'approval.reported.not_reported']] as const) {
+        const page = mount(<ApprovalCard approval={codex([['a.ts', 'edited', true], ['b.ts', 'not_reported', true]], { reported_more })} onResolve={vi.fn()}/>, locale);
+        const rows = [...page.querySelectorAll('.approval-reported li span')].map(s => s.textContent);
+        expect(rows, locale).toEqual([catalog['approval.reported.edited'], catalog[key]]);
+        act(() => root?.unmount());
+        container?.remove();
+      }
+    }
+    expect(zh['approval.reported.not_kept']).not.toContain('沒有回報變更');
+  });
+
   it('a_reported_path_is_only_text', () => {
     const rtl = String.fromCodePoint(0x202e);
     const page = mount(<ApprovalCard approval={codex([[`<img src=x>\n${rtl}ts.a`, 'edited', true]])} onResolve={vi.fn()}/>);

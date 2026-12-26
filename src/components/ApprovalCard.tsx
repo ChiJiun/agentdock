@@ -331,7 +331,7 @@ export function ApprovalCard({ approval, onResolve, onReveal, resolved }: Approv
     {reported.length > 0 && <div className="approval-locations approval-reported">
       <small>{tr('approval.reported')}</small>
       <ul>{reported.map((c, i) => <li key={i}>
-        <span>{tr(`approval.reported.${c.effect}`)}</span>{' '}
+        <span>{tr(c.effect === 'not_reported' && approval.reported_more ? 'approval.reported.not_kept' : `approval.reported.${c.effect}`)}</span>{' '}
         <code style={ISOLATED}><Parts parts={c.parts}/></code>
         {!c.listed && <>{' '}<strong>{tr('approval.reported.unlisted')}</strong></>}
       </li>)}</ul>

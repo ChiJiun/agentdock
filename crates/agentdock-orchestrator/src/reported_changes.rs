@@ -26,7 +26,8 @@ pub enum ReportedEffect {
     Edited,
     /// Neither text: a rename without an edit, or an empty file.
     NoText,
-    /// Not a diff: a path of the request that no reported change names. Only the card sets it.
+    /// Not a diff: a path of the request that no kept change names. Only the card sets it. With
+    /// [`ReportedCall::more`] the agent may have reported it.
     NotReported,
 }
 

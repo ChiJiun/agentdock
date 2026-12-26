@@ -2664,6 +2664,7 @@ async fn cancel_overtaken_by_an_operation_start_fails_then_succeeds() {
     let second = running_operation(&fx, OperationKind::GitPush, target, None).await;
     let second_op = fx.last_operation();
     let changes = task_changes(&fx.task_events(&fx.task));
+    assert!(!cancel.is_finished(), "step 1 waits for the first");
     go_on.send(()).unwrap();
 
     let refused = cancel.await.unwrap();

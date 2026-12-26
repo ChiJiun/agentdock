@@ -517,11 +517,13 @@ impl Shown {
             .iter()
             .map(|(path, effect)| (path.as_str(), *effect))
             .collect();
+        let mut named: HashSet<&str> = rows.iter().map(|(path, _)| *path).collect();
         for &location in locations {
-            if !rows.iter().any(|(path, _)| *path == location) {
+            if named.insert(location) {
                 rows.push((location, ReportedEffect::NotReported));
             }
         }
+        let listed: HashSet<&str> = locations.iter().copied().collect();
         let paths: Vec<&str> = rows.iter().map(|(path, _)| *path).collect();
         let shown = Locations::of(&paths, redactor);
         self.locations_reserved |= shown.reserved;
@@ -535,7 +537,7 @@ impl Shown {
             .map(|(path, (raw, effect))| ReportedChange {
                 path,
                 effect,
-                listed: locations.contains(&raw),
+                listed: listed.contains(raw),
             })
             .collect();
     }
@@ -3930,6 +3932,7 @@ pub(crate) mod tests {
         assert!(shown_with(call, Some(&earlier)).reported_more);
         let view = record(ApprovalSource::AcpPermission).pending_view(Some(&s));
         assert_eq!(view.reported_changes, s.reported_changes);
+        assert!(!view.reported_more && !view.changes_unseen);
         // An empty content list, a null one and an empty `rawInput` show nothing either.
         for (key, value) in [
             ("content", serde_json::json!([])),
@@ -3976,6 +3979,56 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn each_path_has_one_row_per_effect_in_order() {
+        use ReportedEffect::{Edited, Emptied, NotReported};
+        let earlier = ReportedCall {
+            more: true,
+            ..report(&[("b.rs", Edited), ("x.rs", Edited), ("b.rs", Emptied)])
+        };
+        let call = patch(&["d.rs", "b.rs", "a.rs", "d.rs", "b.rs"]);
+        let s = shown_with(call, Some(&earlier));
+        assert_eq!(
+            s.reported(),
+            [
+                ("b.rs".into(), Edited, true),
+                ("x.rs".into(), Edited, false),
+                ("b.rs".into(), Emptied, true),
+                ("d.rs".into(), NotReported, true),
+                ("a.rs".into(), NotReported, true)
+            ]
+        );
+        assert!(s.reported_more);
+    }
+
+    /// The marker is longer than the secret, so the bound cuts a reported path of the longest
+    /// length, marker included: no segment says that a rule hid something.
+    #[test]
+    fn a_reported_path_cut_by_its_redaction_is_deny_only() {
+        let raw = format!("{}/{SECRET}", "p".repeat(LOCATION - SECRET.len() - 1));
+        assert_eq!(raw.chars().count(), LOCATION);
+        let call = patch(&["old.rs"]);
+        let plain = shown_with(
+            call.clone(),
+            Some(&report(&[("p.rs", ReportedEffect::Edited)])),
+        );
+        assert!(!plain.incomplete && !plain.hides());
+        let s = shown_with(
+            call,
+            Some(&report(&[(raw.as_str(), ReportedEffect::Edited)])),
+        );
+        assert!(!s.reported()[0].0.contains(SECRET));
+        let marked = s.paths().flatten().any(Segment::hides);
+        assert!(!marked, "the marker is cut");
+        assert!(s.locations_redacted() && s.hides());
+        let rec = record(ApprovalSource::AcpPermission);
+        let fp = rec.card_fingerprint(Some(&s));
+        assert_eq!(
+            check_card(&rec, Some(&s), Outcome::Approved, &fp, true),
+            Err(ApprovalError::Incomplete)
+        );
+    }
+
+    #[test]
     fn a_request_with_input_ignores_the_report() {
         let earlier = report(&[("b.rs", ReportedEffect::Emptied)]);
         let bare = patch(&["a.rs"]);
@@ -4007,6 +4060,8 @@ pub(crate) mod tests {
             let s = shown(call.clone());
             assert!(s.changes_unseen, "{kind}");
             assert!(!s.incomplete && s.reported_changes.is_empty(), "{kind}");
+            let view = record(ApprovalSource::AcpPermission).pending_view(Some(&s));
+            assert!(view.changes_unseen && !view.reported_more, "{kind}");
             // Something was reported, but nothing the card can name.
             let lost = ReportedCall {
                 changes: vec![],
@@ -4015,6 +4070,8 @@ pub(crate) mod tests {
             let s = shown_with(call.clone(), Some(&lost));
             assert!(s.changes_unseen && s.reported_more, "{kind}");
             assert!(s.reported_changes.is_empty(), "{kind}");
+            let view = record(ApprovalSource::AcpPermission).pending_view(Some(&s));
+            assert!(view.changes_unseen && view.reported_more, "{kind}");
             let earlier = report(&[("a.rs", ReportedEffect::Edited)]);
             assert!(!shown_with(call, Some(&earlier)).changes_unseen, "{kind}");
         }

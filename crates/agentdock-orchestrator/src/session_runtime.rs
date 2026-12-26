@@ -738,6 +738,16 @@ impl WaitingPrompts {
     }
 }
 
+/// The prompts that waited at one look ([`SessionRuntime::waiting_prompts`]).
+#[derive(Default)]
+pub(crate) struct SeenPrompts(Vec<Arc<WaitState>>);
+
+impl SeenPrompts {
+    pub(crate) fn any(&self) -> bool {
+        !self.0.is_empty()
+    }
+}
+
 /// A prompt on its way ([`SessionRuntime::announce_prompt`]). It stops waiting only after its S05
 /// is committed, it is refused or it can only be refused ([`SessionRuntime::withdraw_waiting`]):
 /// whoever sees no waiting prompt and *then* reads an idle session knows that no earlier prompt can
@@ -2577,7 +2587,11 @@ impl SessionRuntime {
     /// committed before the prompt stops waiting.
     #[must_use]
     pub fn prompt_waiting(&self) -> bool {
-        !self.shared.waiting.list().is_empty()
+        self.waiting_prompts().any()
+    }
+
+    pub(crate) fn waiting_prompts(&self) -> SeenPrompts {
+        SeenPrompts(self.shared.waiting.list().clone())
     }
 
     /// Withdraws the prompts that wait now (`Err(Withdrawn)`, never written or sent): none of them
@@ -2602,6 +2616,18 @@ impl SessionRuntime {
             self.cancel_turn(Some(turn.clone())).await?;
         }
         Ok(!withdrawn.is_empty())
+    }
+
+    /// Cancels the turn that a prompt of `seen` started before
+    /// [`withdraw_waiting`](Self::withdraw_waiting) looked; that call cancels the others.
+    pub(crate) async fn cancel_started(&self, seen: &SeenPrompts) -> Result<(), OrchestratorError> {
+        for prompt in &seen.0 {
+            let started = prompt.turn.get();
+            if let Some(turn) = started.filter(|_| !prompt.withdrawn.load(Ordering::SeqCst)) {
+                self.cancel_turn(Some(turn.clone())).await?;
+            }
+        }
+        Ok(())
     }
 
     /// [`prompt`](Self::prompt) for a prompt that is already announced.

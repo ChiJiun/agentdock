@@ -67,7 +67,7 @@ use crate::approvals::ApprovalService;
 use crate::checks::CheckService;
 use crate::publish::PublishService;
 use crate::publish_pr::publish_basis;
-use crate::session_runtime::{PromptOrigin, SessionConfig, SessionRuntime};
+use crate::session_runtime::{PromptOrigin, SeenPrompts, SessionConfig, SessionRuntime};
 use crate::trust_gate::TrustGate;
 use crate::{DispatchRefusal, OrchestratorError};
 
@@ -903,6 +903,9 @@ impl TaskService {
         let started = turn.waiting && !rt.withdraw_waiting().await?;
         if running || started {
             rt.cancel().await?;
+        } else {
+            // Another prompt was withdrawn: one seen at the lookup may still have started.
+            rt.cancel_started(&turn.seen).await?;
         }
         Ok(())
     }
@@ -1058,7 +1061,9 @@ impl TaskService {
             return Ok(None);
         };
         let rt = self.session_runtime(&session);
-        let waiting = rt.as_ref().is_some_and(|rt| rt.prompt_waiting());
+        let seen = rt
+            .as_ref()
+            .map_or_else(SeenPrompts::default, |rt| rt.waiting_prompts());
         if let Some(hook) = &self.inner.hooks.coding_turn_between_reads {
             hook().await;
         }
@@ -1067,7 +1072,8 @@ impl TaskService {
         Ok(Some(CodingTurn {
             session,
             rt,
-            waiting,
+            waiting: seen.any(),
+            seen,
             state: info.map_or(SessionState::Closed, |i| i.state),
         }))
     }
@@ -1091,6 +1097,7 @@ pub(crate) struct CodingTurn {
     pub session: SessionId,
     pub rt: Option<Arc<SessionRuntime>>,
     pub waiting: bool,
+    pub seen: SeenPrompts,
     pub state: SessionState,
 }
 

@@ -1027,7 +1027,8 @@ async fn close_disconnected_does_not_block_the_runtime() {
     has_store.await.unwrap();
     let close =
         SessionRuntime::close_disconnected(Arc::clone(&env.store), &sid, SessionOutcome::Abandoned);
-    let (closed, ()) = tokio::join!(close, async { let_go.send(()).unwrap_or_default() });
+    let let_go = async { let_go.send(()).unwrap_or_default() };
+    let (closed, ()) = tokio::join!(biased; close, let_go);
     closed.unwrap();
     assert!(
         holder.join().unwrap(),
