@@ -68,6 +68,14 @@ describe('end-to-end language preferences (host-owned, no adapter attached)', ()
     expect(t('en-US', 'monitor.group.decision')).toBe('Needs your decision');
     expect(t('zh-TW', 'header.notifications', { count: 2 })).toContain('2');
   });
+  it('names tabs and buttons in Chinese texts as the Chinese screen shows them', () => {
+    const zh = catalogs['zh-TW'];
+    const english = Object.entries(zh).filter(([, text]) => /\b(Changes|Checks|Stop)\b/.test(text));
+    expect(english).toEqual([]);
+    expect(zh['tasks.error.commit_still_dirty']).toContain(`「${zh['inspector.changes']}」分頁`);
+    expect(zh['tasks.error.worktree_changed_after_checks']).toContain(`「${zh['inspector.checks']}」分頁`);
+    expect(zh['tasks.done.agentBusy']).toContain(`「${zh['composer.stop']}」`);
+  });
   it('really skips an own __proto__ key from parsed JSON and keeps the newest 200 overrides', () => {
     const polluted = JSON.parse('{"version":1,"projects":{"__proto__":{"workflowLocale":"en-US"},"ok":{"workflowLocale":"en-US"}}}') as unknown;
     const parsed = parseSettings(polluted);

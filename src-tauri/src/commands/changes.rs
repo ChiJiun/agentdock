@@ -266,7 +266,8 @@ pub(crate) fn git_message(e: &GitError) -> String {
 }
 
 /// `D:/a b/.git/index.lock` -> `…/.git/index.lock`, `/srv/a/b` -> `…/b`. An unquoted path with
-/// spaces is cut up to its last separator before the next punctuation.
+/// spaces is cut up to its last separator before the next `: `, `; ` or `, ` and another absolute
+/// path: any other comma or parenthesis can be part of a folder name.
 fn cut_absolute_paths(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -283,10 +284,14 @@ fn cut_absolute_paths(text: &str) -> String {
         }
         let end = match quote {
             Some(q) => rest.find(q),
-            None => [": ", "; ", ", ", ")"]
-                .iter()
-                .filter_map(|stop| rest.find(stop))
-                .min(),
+            None => {
+                let hard = [": ", "; "].iter().filter_map(|stop| rest.find(stop)).min();
+                let text = &rest[..hard.unwrap_or(rest.len())];
+                text.match_indices(", ")
+                    .map(|(i, _)| i)
+                    .find(|i| starts_absolute(&text[i + 2..]))
+                    .or(hard)
+            }
         }
         .unwrap_or(rest.len());
         let path = rest[..end].replace('\\', "/");
@@ -566,6 +571,26 @@ mod tests {
             (
                 "fatal: not a git repository: /srv/some one/repo",
                 "fatal: not a git repository: …/repo",
+            ),
+            (
+                "error: open(D:/Doe, John/repo/a.txt): Permission denied",
+                "error: open(…/a.txt): Permission denied",
+            ),
+            (
+                r"cannot open C:\Work, B, C\some one\a.txt; giving up",
+                "cannot open …/a.txt; giving up",
+            ),
+            (
+                "error: open(C:/Work (Doe)/repo/a.txt): Permission denied",
+                "error: open(…/a.txt): Permission denied",
+            ),
+            (
+                "cannot open /srv/some one/x, /srv/Doe, John/y, giving up",
+                "cannot open …/x, …/y, giving up",
+            ),
+            (
+                "error: /srv/some one/x: see a/b; /srv/some one/y; see c/d",
+                "error: …/x: see a/b; …/y; see c/d",
             ),
             (
                 "see ~/repo, https://example.invalid/a/b and src/a.rs / b",
