@@ -57,9 +57,9 @@ pub(super) fn stored_ci_send_back(
 }
 
 /// Whether the user may give the task up now (T36): it is in `pr`, no operation has an unknown
-/// outcome, and the latest push or pull request creation of this PR round failed. `failed` has no
-/// exit for a task whose operation still waits for "Check result", so that is refused before
-/// anything else.
+/// outcome, and the latest push or pull request creation of this PR round failed. A failed
+/// task cannot be retried while an operation still waits for "Check result", so that is refused
+/// before anything else.
 pub(super) fn may_give_up(tx: &Tx<'_>, row: &TaskRow) -> Result<(), TaskError> {
     if row.state != TaskState::Pr {
         return Err(TaskError::Transition(format!(

@@ -555,8 +555,9 @@ impl PublishService {
     /// `operation.reconciled{finding, evidence}` (actor integration): a `git_push` with `git
     /// ls-remote` against `expected_sha`, a `pr_create` with the P7-3 lookup by head branch.
     /// Never pushes and never creates a PR. A `failed{effect: unknown}` cannot be reconciled in
-    /// the contract: `NeedsReconcile`. A cancelled task whose worktree folder was deleted is
-    /// `undeterminable`: the probe needs the folder, and nothing else could settle the operation.
+    /// the contract: `NeedsReconcile`. A cancelled or failed task whose worktree folder was deleted
+    /// is `undeterminable`: the probe needs the folder, and nothing else could settle the operation
+    /// (T47 refuses the retry until then).
     pub async fn reconcile(&self, operation: &OperationId) -> Result<Reconciliation, PublishError> {
         let (store, id) = (Arc::clone(&self.store), operation.clone());
         let (task, effect): (TaskId, Option<String>) = blocking(move || {
@@ -592,10 +593,15 @@ impl PublishService {
         }
         let row = self.row(&task).await?;
         let (finding, evidence) = match (self.worktree(&row).await, op.kind) {
-            (Err(_), _) if row.state == TaskState::Cancelled && worktree_deleted(&row) => (
-                ReconcileFinding::Undeterminable,
-                "the worktree folder of this cancelled task does not exist any more".into(),
-            ),
+            (Err(_), _)
+                if matches!(row.state, TaskState::Cancelled | TaskState::Failed)
+                    && worktree_deleted(&row) =>
+            {
+                (
+                    ReconcileFinding::Undeterminable,
+                    "the worktree folder of this task does not exist any more".into(),
+                )
+            }
             (Err(e), _) => return Err(e),
             (Ok((branch, wt)), OperationKind::GitPush) => {
                 self.reconcile_push(&op.target, &wt, &branch).await?

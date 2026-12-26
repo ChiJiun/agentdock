@@ -1,7 +1,7 @@
 import type { PublishBlocker } from '../ipc/ci';
 import type { ReconcileFinding, TaskState } from '../ipc/contract';
 import type { PrPreview, PrState, PrText } from '../ipc/publish';
-import type { TaskView } from '../ipc/tasks';
+import type { TaskFailureCode, TaskView } from '../ipc/tasks';
 import type { PublishFamily } from './publishProblem';
 
 /** How the last command of a task ended, when the task's own status does not show it. */
@@ -46,6 +46,12 @@ function inPrPart(task: TaskView): boolean | undefined {
   }
 }
 
+/**
+ * T36 and T45, the failures that can leave an operation with an unknown outcome behind: only `pr` starts one, and `ci` is
+ * entered only without one. Such a task cannot be retried until the user checks it, also after a restart.
+ */
+const FAILED_FROM_PR: readonly TaskFailureCode[] = ['operation_failed', 'abandoned_by_user'];
+
 /** One approval round trip (T19): why it ended must survive the way back to `pr`. */
 const APPROVAL_LOOP: readonly TaskState[] = ['pr', 'awaiting_approval'];
 
@@ -73,10 +79,11 @@ export function notePrTasks(works: PrWorks, tasks: readonly TaskView[]): void {
 /**
  * Only then is `task_pr_status` read: every other task has nothing to show and must not depend on that command. A completed
  * or cancelled task is always asked, because only the answer tells whether it has a pull request, or an operation with an
- * unknown outcome that keeps it in the inbox until the user checks it.
+ * unknown outcome that keeps it in the inbox until the user checks it. So is a task that failed out of the PR part.
  */
 export function showsPrPanel(works: PrWorks, task: TaskView): boolean {
-  return task.state === 'completed' || task.state === 'cancelled' || (inPrPart(task) !== false && works.has(task.task_id));
+  const failedFromPr = task.state === 'failed' && FAILED_FROM_PR.some(code => code === task.failure?.code);
+  return task.state === 'completed' || task.state === 'cancelled' || failedFromPr || (inPrPart(task) !== false && works.has(task.task_id));
 }
 
 /** Starts `action` unless a command of this task runs. The outcome is written even when no panel is mounted any more. */

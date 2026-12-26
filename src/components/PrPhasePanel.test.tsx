@@ -16,10 +16,10 @@ import { PrPhasePanel } from './PrPhasePanel';
 import { notePrTasks, showsPrPanel, startPrCommand, type PrWorks } from './prWorks';
 import { LanguageProvider } from '../i18n/context';
 import type { Locale } from '../i18n/language';
-import { t, type MessageKey } from '../i18n/messages';
+import { catalogs, t, type MessageKey } from '../i18n/messages';
 import type { PrCiStatusView } from '../ipc/ci';
 import { RECONCILE_FINDINGS, TASK_STATES, type TaskState } from '../ipc/contract';
-import type { TaskView } from '../ipc/tasks';
+import { TASK_FAILURE_CODES, type TaskView } from '../ipc/tasks';
 import { BLOCKERS, CI_STATUSES, PR_VIEW, PULL_REQUEST, PUSHED_SHA, ciView, operation } from '../testing/prStatus';
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -114,6 +114,21 @@ describe('which tasks have a panel', () => {
       notePrTasks(works, [task(state, state === 'interrupted' ? { interruption: { reason: 'user_paused', phase } } : {})]);
       expect(showsPrPanel(works, task(state, state === 'interrupted' ? { interruption: { reason: 'user_paused', phase } } : {})), `${state} ${phase}`).toBe(true);
     }
+  });
+
+  it('after_a_restart_only_a_failure_of_the_pr_part_is_asked', async () => {
+    status = () => { throw refusal('internal'); };
+    const asked: string[] = [];
+    for (const code of [undefined, 'code_of_another_writer', ...TASK_FAILURE_CODES]) {
+      works = new Map();
+      tauri.invoke.mockClear();
+      await show(task('running'));
+      await show(task('failed', code === undefined ? {} : { failure: { code } }));
+      // An unreadable status is shown where an unknown outcome may be hidden, and nowhere else.
+      expect(button('Read again') !== undefined, code).toBe(calls('task_pr_status').length > 0);
+      if (panel() !== null) asked.push(code!);
+    }
+    expect(asked).toEqual(['abandoned_by_user', 'operation_failed']);
   });
 
   it('an_approval_or_failure_belongs_to_the_phase_last_seen', async () => {
@@ -423,6 +438,43 @@ describe('unknown results', () => {
     status = () => { throw refusal('internal'); };
     await storeChanged();
     expect(button('Read again')).toBeDefined();
+  });
+
+  it('a_failed_task_is_asked_about_an_unknown_outcome_after_a_restart', async () => {
+    for (const code of ['operation_failed', 'abandoned_by_user']) {
+      const failed = task('failed', { failure: { code } });
+      for (const finding of RECONCILE_FINDINGS) {
+        works = new Map();
+        status = outside(UNKNOWN, 'failed');
+        await show(task('running'));
+        await show(failed);
+        const name = `${code} ${finding}`;
+        expect(text(), name).toContain('cannot be retried until then');
+        expect([...panel()!.querySelectorAll('button')].map(b => b.textContent), name).toEqual(['Check result']);
+        handlers.operation_reconcile = () => { status = outside(PR_VIEW, 'failed'); return { finding, evidence: 'x' }; };
+        await click(button('Check result'));
+        expect(text(), name).toContain(t('en-US', `pr.finding.${finding}`));
+        expect(panel()!.querySelectorAll('button'), name).toHaveLength(0);
+      }
+      // The next start: nothing is left to say, also while the status is being read.
+      const reading = deferred();
+      works = new Map();
+      status = () => reading.promise;
+      await show(task('running'));
+      await show(failed);
+      expect(panel(), code).toBeNull();
+      await act(async () => reading.resolve(outside({ ...PUSHED, pull_request: PULL_REQUEST }, 'failed')));
+      expect(panel(), code).toBeNull();
+    }
+  });
+
+  it('every_text_that_sends_the_user_to_the_check_names_the_button_as_it_is', () => {
+    const named = (Object.keys(catalogs['en-US']) as MessageKey[])
+      .filter(key => key !== 'pr.check' && catalogs['en-US'][key].includes(catalogs['en-US']['pr.check']));
+    expect(named).toEqual(expect.arrayContaining([
+      'publish.fix.needs_reconcile', 'publish.fix.push_unconfirmed', 'publish.fix.outcome_unknown', 'publish.fix.result_not_recorded',
+    ]));
+    for (const key of named) expect(catalogs['zh-TW'][key], key).toContain(`「${catalogs['zh-TW']['pr.check']}」`);
   });
 
   it('cancel_during_a_push_leads_to_check_result', async () => {

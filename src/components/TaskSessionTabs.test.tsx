@@ -36,8 +36,8 @@ let container: HTMLDivElement | undefined;
 let sessionsOf: Record<string, TaskSessionView[] | (() => Promise<TaskSessionView[]>)>;
 
 const flush = () => act(async () => { await new Promise(r => setTimeout(r, 0)); await new Promise(r => setTimeout(r, 0)); });
-async function render(taskId: string, onSelect = vi.fn(), locale: Locale = 'en-US') {
-  const ui = (id: string) => <LanguageProvider locale={locale}><TaskSessionTabs taskId={id} onSelect={onSelect}/></LanguageProvider>;
+async function render(taskId: string, onSelect = vi.fn(), locale: Locale = 'en-US', open?: { sessionId: string }) {
+  const ui = (id: string) => <LanguageProvider locale={locale}><TaskSessionTabs taskId={id} onSelect={onSelect} open={open}/></LanguageProvider>;
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
@@ -137,6 +137,22 @@ describe('TaskSessionTabs', () => {
     await storeChangedWith(relaunched);
     expect(lastSelected(onSelect)?.session_id).toBe(NEWEST);
     expect(labels(page)).toEqual(['Implementation (replaced)', 'Repair 1 (replaced)', 'Repair 2 (live)', 'Reviewer']);
+  });
+
+  it('a session asked for before the list has it is opened once, and not over a tab the user pressed meanwhile', async () => {
+    const asked = { sessionId: NEWEST };
+    const later: TaskSessionView[] = [...SESSIONS, { ...REVIEW, session_id: NEWEST }];
+    for (const pressed of [false, true]) {
+      sessionsOf.t1 = SESSIONS;
+      const { page, onSelect } = await render('t1', vi.fn(), 'en-US', asked);
+      expect(lastSelected(onSelect)?.session_id).toBe(REPAIR.session_id);
+      if (pressed) await act(async () => { tabs(page)[0]!.click(); });
+      await storeChangedWith(later);
+      expect(tabs(page)).toHaveLength(4);
+      expect(lastSelected(onSelect)?.session_id, `pressed: ${pressed}`).toBe(pressed ? OLD.session_id : NEWEST);
+      act(() => root?.unmount());
+      page.remove();
+    }
   });
 
   it('follows a new live session by default', async () => {
