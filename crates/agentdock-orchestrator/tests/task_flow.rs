@@ -3500,6 +3500,40 @@ fn failing_check(name: &str, steps: &[String], code: u8) -> serde_json::Value {
     check_def(name, &["exec", &shell, flag, &script.join(join)])
 }
 
+/// The part of a repair prompt between the log marks of the check `name`. The command of a
+/// [`failing_check`] holds the text it prints, so a test of the log looks only here.
+fn quoted_log<'a>(text: &'a str, name: &str) -> &'a str {
+    check_section(text, name)
+        .split_once("\n--- log ---\n")
+        .and_then(|(_, rest)| rest.split_once("\n--- end of log ---"))
+        .unwrap_or_else(|| panic!("no quoted log of {name}: {text}"))
+        .0
+}
+
+/// The repair prompt from the line after the check `name` on.
+fn check_section<'a>(text: &'a str, name: &str) -> &'a str {
+    text.split_once(&format!("\n\nCheck: {name}\n"))
+        .unwrap_or_else(|| panic!("{name} is not named: {text}"))
+        .1
+}
+
+/// The two lines a repair prompt has for `command` (JSON) and `cwd`, after the exit code.
+fn command_lines(code: u8, command: &str, cwd: &str) -> String {
+    format!(
+        "Exit code: {code}\n\
+         Command AgentDock ran (argv as JSON, no shell; redacted, may be cut): {command}\n\
+         Working directory (relative to the current directory): \"{cwd}\"\n"
+    )
+}
+
+/// The payloads of the `check.started` events of the check `name`.
+fn started_checks<'a>(evs: &'a [EventEnvelope], name: &str) -> Vec<&'a serde_json::Value> {
+    evs.iter()
+        .filter(|e| e.event_type.as_str() == "check.started" && e.payload["name"] == name)
+        .map(|e| &e.payload)
+        .collect()
+}
+
 impl Fx {
     fn count_trigger(&self, task: &TaskId, trigger: &str) -> usize {
         self.task_events(task)
@@ -3548,7 +3582,7 @@ impl Fx {
 }
 
 /// §6 `failing_check_sends_back_then_passes` (G8 "test failure repair"): T22, a repair prompt
-/// with the check name and exit code to the same (live) session, then a passing run reaches
+/// with the check name, exit code and recorded command to the same (live) session, then a passing run reaches
 /// `review`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failing_check_sends_back_then_passes() {
@@ -3573,7 +3607,20 @@ async fn failing_check_sends_back_then_passes() {
     assert_eq!(repair.payload["origin"], "orchestrator");
     let text = prompt_text(repair);
     assert!(text.contains("Check: unit\nExit code: 1\n"), "{text}");
-    assert!(text.contains("unit-broke"), "{text}");
+    let ran = started_checks(&evs, "unit")[0];
+    assert!(
+        ran["command"].to_string().contains("unit-broke"),
+        "precondition: {ran}"
+    );
+    assert!(
+        check_section(&text, "unit").starts_with(&command_lines(
+            1,
+            &ran["command"].to_string(),
+            "."
+        )),
+        "{text}"
+    );
+    assert!(quoted_log(&text, "unit").contains("unit-broke"), "{text}");
     assert!(text.contains("Do not push"), "{text}");
     assert_eq!(fx.launched.lock().unwrap().len(), 1, "no relaunch needed");
 
@@ -3618,6 +3665,109 @@ async fn repair_prompt_names_only_failed_checks() {
     assert_replays(&fx.store);
 }
 
+/// Each check is quoted with the command of its own run: not that of another check of the run,
+/// nor that of an earlier round under the same name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repair_prompt_quotes_the_command_of_each_run() {
+    let fx = Fx::new("repair-commands").await;
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    std::fs::create_dir(fx.worktree_of(&task).join("web app")).unwrap();
+    fx.write_checks(&[failing_check("unit", &[say("first-round")], 1)]);
+    fx.repair_round(&task, 1).await;
+    let mut lint = failing_check("lint", &[say("lint-only")], 2);
+    lint["cwd"] = "web app".into();
+    fx.write_checks(&[failing_check("unit", &[say("second-round")], 1), lint]);
+    fx.repair_round(&task, 2).await;
+
+    let evs = fx.task_events(&task);
+    let units = started_checks(&evs, "unit");
+    let lints = started_checks(&evs, "lint");
+    assert_eq!((units.len(), lints.len()), (2, 1));
+    let [first, second] = [0, 1].map(|n| prompt_text(prompts(&evs)[n + 1]));
+    for (text, name, code, ran, cwd) in [
+        (&first, "unit", 1, units[0], "."),
+        (&second, "unit", 1, units[1], "."),
+        (&second, "lint", 2, lints[0], "web app"),
+    ] {
+        let want = command_lines(code, &ran["command"].to_string(), cwd);
+        assert!(check_section(text, name).starts_with(&want), "{text}");
+    }
+    assert!(!second.contains("first-round"), "{second}");
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// The settings changed after the run: the agent is told the command that failed, not the one
+/// configured now, in the round's own prompt and in a resent one. The cwd is stored as it was
+/// configured, so its secret (known only to the app's redactor) is redacted by the prompt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repair_prompt_quotes_the_command_that_ran_not_the_configured_one() {
+    for resent in [false, true] {
+        let (reached, release, hold) = gate_first();
+        let (verify_before_lock, ensure_ended) = if resent {
+            (None, Some(hold))
+        } else {
+            (Some(hold), None)
+        };
+        let secret = "known-app-secret-0123456789";
+        let fx = Fx::with(
+            &format!("repair-ran-{resent}"),
+            Opts {
+                secrets: vec![secret.to_owned()],
+                hooks: TaskTestHooks {
+                    verify_before_lock,
+                    ensure_ended,
+                    // Only the prompt's own redaction may remove the secret from its text.
+                    edit_launch: Some(Arc::new(|cfg: &mut SessionConfig| {
+                        cfg.redactor = Arc::new(Redactor::new(&[], &[]));
+                    })),
+                    ..TaskTestHooks::default()
+                },
+                ..Opts::default()
+            },
+        )
+        .await;
+        let (task, _) = fx.running_idle("SAY: ok").await;
+        std::fs::create_dir(fx.worktree_of(&task).join(secret)).unwrap();
+        let mut unit = failing_check("unit", &[say("as-it-ran")], 3);
+        unit["cwd"] = secret.into();
+        fx.write_checks(&[unit]);
+        fx.svc().implementation_done(&task, None).await.unwrap();
+        tokio::time::timeout(LONG, reached.notified())
+            .await
+            .expect("the run ended");
+        fx.write_checks(&[failing_check("unit", &[say("changed-later")], 3)]);
+        let prompt = if resent {
+            fx.svc().pause(&task).await.unwrap();
+            release.notify_one();
+            fx.resume_handoff(&task).await
+        } else {
+            release.notify_one();
+            fx.wait_events(&task, "the repair prompt", |evs| prompts(evs).len() == 2)
+                .await;
+            prompts(&fx.task_events(&task))[1].clone()
+        };
+        let origin = if resent { "handoff" } else { "orchestrator" };
+        assert_eq!(prompt.payload["origin"], origin);
+        let text = prompt_text(&prompt);
+        let evs = fx.task_events(&task);
+        let ran = started_checks(&evs, "unit")[0];
+        assert_eq!(ran["cwd"], secret, "precondition: stored as configured");
+        let command = ran["command"].to_string();
+        assert!(command.contains("as-it-ran"), "precondition: {command}");
+        let want = command_lines(3, &command, "[REDACTED:known_secret]");
+        assert!(check_section(&text, "unit").starts_with(&want), "{text}");
+        assert!(
+            !text.contains("changed-later") && !text.contains(secret),
+            "{text}"
+        );
+        fx.svc().cancel(&task).await.unwrap();
+        fx.no_process_left().await;
+        assert_replays(&fx.store);
+    }
+}
+
 /// The repair prompt quotes the end of the stored (redacted) log and nothing of its start; the
 /// stored log really is longer than the quoted part and really has the secret redacted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3648,15 +3798,11 @@ async fn repair_prompt_has_only_the_log_tail() {
 
     let text = prompt_text(prompts(&evs)[1]);
     assert!(text.contains("Exit code: 3"), "{text}");
-    assert!(text.contains("END-MARK"), "the end of the log is quoted");
     assert!(text.contains("cut to the last 8192 bytes"), "{text}");
-    assert!(!text.contains("HEAD-MARK"), "the start of the log is not");
     assert!(!text.contains(&secret), "{text}");
-    let quoted = text
-        .split("--- log ---\n")
-        .nth(1)
-        .and_then(|rest| rest.split("--- end of log ---").next())
-        .unwrap();
+    let quoted = quoted_log(&text, "unit");
+    assert!(quoted.contains("END-MARK"), "the end of the log is quoted");
+    assert!(!quoted.contains("HEAD-MARK"), "the start of the log is not");
     assert!(quoted.len() < 8 * 1024 + 256, "{}", quoted.len());
     fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
@@ -4346,6 +4492,10 @@ async fn undelivered_repair_prompt_is_resent_once_on_resume() {
         assert_eq!(handoff.payload["origin"], "handoff");
         let text = prompt_text(&handoff);
         assert!(text.contains("SAY: ok") && text.contains("Check: unit\nExit code: 3\n"));
+        let evs = fx.task_events(&task);
+        let ran = started_checks(&evs, "unit")[0];
+        let want = command_lines(3, &ran["command"].to_string(), ".");
+        assert!(check_section(&text, "unit").starts_with(&want), "{text}");
         assert!(text.contains("END-MARK") && text.contains("cut to the last 8192 bytes"));
         assert!(
             !text.contains("HEAD-MARK") && !text.contains(secret),
@@ -4482,8 +4632,10 @@ fn undelivered_repair_prompt_is_resent_after_restart() {
         assert_eq!(handoff.payload["origin"], "handoff");
         assert_ne!(handoff.session_id.as_ref(), Some(&old));
         let text = prompt_text(handoff);
-        assert!(text.contains("Check: unit\nExit code: 1\n"), "{text}");
-        assert!(text.contains("unit-broke"), "{text}");
+        let ran = started_checks(&evs, "unit")[0];
+        let want = command_lines(1, &ran["command"].to_string(), ".");
+        assert!(check_section(&text, "unit").starts_with(&want), "{text}");
+        assert!(quoted_log(&text, "unit").contains("unit-broke"), "{text}");
         assert_eq!(fx.count_trigger(&task, "checks_failed"), 1);
         fx.svc().cancel(&task).await.unwrap();
         fx.no_process_left().await;
