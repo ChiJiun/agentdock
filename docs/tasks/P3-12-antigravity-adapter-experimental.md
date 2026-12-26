@@ -142,7 +142,7 @@ impl AdapterConfig {
 // PR 2: crates/agentdock-orchestrator/src/session_runtime.rs
 //     pub type DispatchGate = Arc<dyn Fn() -> Result<(), DispatchRefusal> + Send + Sync>;   // SessionConfig.dispatch_gate: Option<DispatchGate>
 // PR 3: crates/agentdock-orchestrator/src/session_runtime.rs — SessionRuntime gains:
-//     pub fn prompt_waiting(&self) -> bool; pub async fn withdraw_waiting(&self) -> Result<(), OrchestratorError>;   // the prompt answers Err(Withdrawn)
+//     pub fn prompt_waiting(&self) -> bool; pub async fn withdraw_waiting(&self) -> Result<bool, OrchestratorError>;   // the prompt answers Err(Withdrawn); a turn it started meanwhile is cancelled, any other runs on; false: none waited
 // PR 3: src-tauri/src/commands/transcript.rs — TaskSessionView gains prompt_waiting: bool (IPC only, left out when false)
 ```
 

@@ -43,6 +43,7 @@ pub enum Scenario {
     Scripted,
     Modes,
     ModesLocked,
+    ModesAuthRequired,
     ConfigOptions,
     ConfigOptionsLocked,
     NoModes,
@@ -81,6 +82,7 @@ impl Scenario {
             "scripted" => Self::Scripted,
             "modes" => Self::Modes,
             "modes-locked" => Self::ModesLocked,
+            "modes-auth-required" => Self::ModesAuthRequired,
             "config-options" => Self::ConfigOptions,
             "config-options-locked" => Self::ConfigOptionsLocked,
             "no-modes" => Self::NoModes,
@@ -138,7 +140,7 @@ pub fn dispatch(ctx: &Ctx, msg: &Value) {
                 // Right after the response: the client may not have stored the session id yet.
                 send(&wire::text_chunk("early update"));
             }
-            Scenario::Modes | Scenario::ModesLocked => {
+            Scenario::Modes | Scenario::ModesLocked | Scenario::ModesAuthRequired => {
                 send(&wire::result(id, modes_session_result()));
             }
             Scenario::AgyLike => {
@@ -171,6 +173,14 @@ pub fn dispatch(ctx: &Ctx, msg: &Value) {
         // `modes-locked`: the modes are offered, but no switch is allowed.
         "session/set_mode" if ctx.scenario == Scenario::ModesLocked => {
             send(&wire::error(id, -32603, "Mode change refused"));
+        }
+        "session/set_mode" if ctx.scenario == Scenario::ModesAuthRequired => {
+            send(&wire::error_data(
+                id,
+                -32000,
+                "Authentication required",
+                failure_data(),
+            ));
         }
         "session/set_config_option" if ctx.scenario == Scenario::ConfigOptions => {
             set_config_option(id, params);
@@ -287,6 +297,7 @@ fn run_prompt(ctx: &Ctx, id: &Value, text: &str) {
         | Scenario::ExitEarly
         | Scenario::SleepForever
         | Scenario::AuthRequired
+        | Scenario::ModesAuthRequired
         | Scenario::NoModes
         | Scenario::HangSession
         | Scenario::StderrEnv
@@ -1508,6 +1519,7 @@ mod tests {
             "scripted",
             "modes",
             "modes-locked",
+            "modes-auth-required",
             "config-options",
             "config-options-locked",
             "no-modes",
