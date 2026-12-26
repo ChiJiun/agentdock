@@ -926,7 +926,8 @@ async fn review_turn_does_not_hold_task_lock() {
     })
     .await;
     let reviewer = reviewers(&fx, &task)[0].id.clone();
-    tokio::time::timeout(Duration::from_secs(2), fx.svc().pause(&task))
+    // The whole turn takes 10 s (50 chunks, 200 ms apart).
+    tokio::time::timeout(Duration::from_secs(5), fx.svc().pause(&task))
         .await
         .expect("pause did not wait for the reviewer's turn")
         .unwrap();

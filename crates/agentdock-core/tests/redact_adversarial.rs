@@ -8,6 +8,18 @@ fn r() -> Redactor {
     )
 }
 
+fn assert_linear(input: &str) {
+    let t = Instant::now();
+    let _ = r().redact_text(input);
+    // Linear: about 2 s on a slow CI runner (debug build). Rescanning the rest of the text at
+    // every near-match took 90 s and more on a faster machine.
+    assert!(
+        t.elapsed() < Duration::from_secs(20),
+        "took {:?}",
+        t.elapsed()
+    );
+}
+
 #[test]
 fn github_token_is_removed_and_rule_recorded() {
     let tok = format!("ghp_{}", "0".repeat(36));
@@ -64,13 +76,7 @@ fn home_path_generalized_unix_form() {
 fn hostile_input_finishes_within_budget() {
     // APR-3 style: long near-matches must not cause super-linear time.
     let s = format!("{}{}", "ghp_".repeat(200_000), "sk-".repeat(100_000));
-    let t = Instant::now();
-    let _ = r().redact_text(&s);
-    assert!(
-        t.elapsed() < Duration::from_secs(2),
-        "took {:?}",
-        t.elapsed()
-    );
+    assert_linear(&s);
 }
 
 #[test]
@@ -235,18 +241,11 @@ fn known_secret_with_regex_metacharacters_is_matched_literally() {
 
 #[test]
 fn hostile_private_key_and_header_inputs_finish_within_budget() {
-    let s = format!(
-        "{}{}",
-        "-----BEGIN PRIVATE KEY-----".repeat(40_000),
-        "authorization:".repeat(40_000)
-    );
-    let t = Instant::now();
-    let _ = r().redact_text(&s);
-    assert!(
-        t.elapsed() < Duration::from_secs(2),
-        "took {:?}",
-        t.elapsed()
-    );
+    let keys = "-----BEGIN PRIVATE KEY-----".repeat(40_000);
+    let headers = "authorization:".repeat(40_000);
+    assert_linear(&format!("{keys}{headers}"));
+    // The open key block above hides every header from the header rule.
+    assert_linear(&headers);
 }
 
 #[test]
