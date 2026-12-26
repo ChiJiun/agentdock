@@ -2374,7 +2374,7 @@ async fn review_phase_permission_is_non_blocking() {
     .await;
     h.env.set_running();
     into_review(&h.env);
-    let mut cfg = h.env.config(mock_agent(), "permission", &[]);
+    let mut cfg = h.env.config(mock_agent(), "permission", &REVIEWER_MODES);
     cfg.role = SessionRole::Review;
     cfg.parent_session_id = Some(coding_id);
     let sid = cfg.session_id.clone();
@@ -3871,7 +3871,7 @@ async fn reviewer_read_with_diff_is_denied() {
         tool_call: Mutex::new(read.clone()),
         options: Mutex::new(None),
     });
-    let mut cfg = h.env.config(mock_agent(), "permission", &[]);
+    let mut cfg = h.env.config(mock_agent(), "permission", &REVIEWER_MODES);
     cfg.role = SessionRole::Review;
     let rt = launch(&h, cfg, Arc::clone(&sw) as Arc<dyn PermissionHandler>).await;
     h.env.set_running();

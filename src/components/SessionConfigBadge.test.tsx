@@ -55,7 +55,11 @@ describe('SessionConfigBadge', () => {
   it('mode_not_set_notice', () => {
     const { requested_permission_mode: _requested, ...rest } = base();
     const view: SessionConfigView = { ...rest, mode_drifted: false, edits_without_permission: false };
-    expect(render(view).textContent).toContain('Mode not set by AgentDock');
+    const page = render(view).textContent;
+    expect(page).toContain('Mode not set by AgentDock');
+    expect(page).toContain('AgentDock cannot see or stop what the agent does without asking');
+    act(() => root?.unmount());
+    expect(render(view, 'zh-TW').textContent).toContain('它不詢問就做的事，AgentDock 看不到也擋不了');
     act(() => root?.unmount());
     const set = render(base());
     expect(set.textContent).not.toContain('Mode not set by AgentDock');

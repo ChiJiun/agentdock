@@ -133,7 +133,7 @@ pub struct PermissionContext {
 /// blocking thread.
 pub type DispatchGate = Arc<dyn Fn() -> Result<(), DispatchRefusal> + Send + Sync>;
 
-/// Failure code of a session that could not be kept in `default` mode, and the text of its
+/// Failure code of a session that could not be kept in its required mode, and the text of its
 /// `CloseReason::ProtocolError`.
 pub(crate) const MODE_RESET_FAILED: &str = "agent_mode_reset_failed";
 
@@ -163,8 +163,9 @@ pub struct SessionConfig {
     pub supersedes_session_id: Option<SessionId>,
     /// `AdapterConfig::permission_mode` (P3-10): set with `session/set_mode` (or the agent's
     /// `mode` config option) before the session is ready; a mode the agent does not offer fails
-    /// the launch. `None`: AgentDock sets no mode (the agent's own default applies). A built-in
-    /// Antigravity id ignores it: its sessions always run in `default` mode (P3-12).
+    /// the launch. `None`: AgentDock sets no mode (the agent's own default applies). Two kinds of
+    /// session ignore it: those of a built-in Antigravity id always run in `default` mode (P3-12),
+    /// other review sessions in `read-only` or `default`, whichever the agent offers.
     pub permission_mode: Option<String>,
     /// `AdapterConfig::client_fs` (P4-6a): passed to `AcpConnection::start`; the requests are
     /// handled by [`ClientFsService`] (P4-6b).
@@ -836,9 +837,10 @@ struct InFlight {
     fut: PromptFut,
 }
 
-/// P3-12: keeps an Antigravity session in `default` mode.
+/// Keeps an Antigravity session (P3-12) or a review session in `mode`.
 struct KeepMode {
     guard: ModeGuard,
+    mode: &'static str,
     /// The `mode` config option that sets it; `None`: `session/set_mode`.
     option: Option<String>,
     reset: Option<ModeFut>,
@@ -867,7 +869,7 @@ struct EventLoop {
     config: Option<SessionConfigReportedPayload>,
     dispatch_gate: Option<DispatchGate>,
     keep_mode: Option<KeepMode>,
-    /// Waits until the session is back in `default` mode.
+    /// Waits until the session is back in its required mode.
     deferred: Option<PromptJob>,
     /// Of the running turn only (#253).
     reported: ReportedCalls,
@@ -939,7 +941,7 @@ impl EventLoop {
                 continue;
             }
             let has_prompt = self.prompt.is_some();
-            let start_deferred = self.deferred.is_some() && !self.away_from_default();
+            let start_deferred = self.deferred.is_some() && !self.away_from_mode();
             let next = {
                 let prompt = &mut self.prompt;
                 let reset = self.keep_mode.as_mut().and_then(|k| k.reset.as_mut());
@@ -996,7 +998,7 @@ impl EventLoop {
                         || self.prompt.is_some()
                         || job.waiting.withdrawn()
                         || self.shared.stopping.load(Ordering::SeqCst);
-                    if refused || !self.away_from_default() {
+                    if refused || !self.away_from_mode() {
                         self.start_prompt(job).await;
                     } else if self.deferred.is_some() {
                         // Only after a dropped `prompt`: its turn is still to run.
@@ -1207,29 +1209,35 @@ impl EventLoop {
             self.after_governor(cancel);
         }
         if !other_modes.is_empty() && !self.close_handled {
-            self.back_to_default(&other_modes).await;
+            self.back_to_mode(&other_modes).await;
         }
     }
 
-    fn away_from_default(&self) -> bool {
+    fn away_from_mode(&self) -> bool {
         self.keep_mode.as_ref().is_some_and(|k| k.guard.away())
     }
 
-    /// P3-12: the agent reported `modes` other than `default`. Sends the reset, or ends the
+    /// The agent reported `modes` other than the required one. Sends the reset, or ends the
     /// session once the resets are used up.
-    async fn back_to_default(&mut self, modes: &[String]) {
+    async fn back_to_mode(&mut self, modes: &[String]) {
+        let Some(keep) = &self.keep_mode else {
+            return;
+        };
         for mode in modes {
             tracing::warn!(
                 adapter_id = %self.shared.ctx.adapter.as_str(),
                 session_id = %self.shared.ctx.session.as_str(),
                 mode = ?self.shared.ctx.clean(mode, bound::CONFIG_VALUE, &mut Rules::new()),
-                "the agent left the required default mode"
+                required = keep.mode,
+                "the agent left the required mode"
             );
         }
-        let exhausted = self.keep_mode.as_ref().is_some_and(|k| k.guard.exhausted());
-        if exhausted {
-            self.fail_mode("the agent keeps switching to a mode other than default")
-                .await;
+        if keep.guard.exhausted() {
+            let why = format!(
+                "the agent keeps switching to a mode other than {}",
+                keep.mode
+            );
+            self.fail_mode(&why).await;
         } else {
             self.send_mode_reset().await;
         }
@@ -1244,18 +1252,13 @@ impl EventLoop {
         }
         let conn = Arc::clone(&self.shared.conn);
         let session = self.shared.acp_session.clone();
-        let option = keep.option.clone();
+        let (option, mode) = (keep.option.clone(), keep.mode);
         // Never awaited here: while this loop waits, the agent's updates and the answer itself
         // would back up.
-        let reset: ModeFut = Box::pin(async move {
-            set_session_mode(
-                &conn,
-                &session,
-                option.as_deref(),
-                ANTIGRAVITY_PERMISSION_MODE,
-            )
-            .await
-        });
+        let reset: ModeFut =
+            Box::pin(
+                async move { set_session_mode(&conn, &session, option.as_deref(), mode).await },
+            );
         keep.reset = Some(queued(reset).await);
     }
 
@@ -1269,8 +1272,8 @@ impl EventLoop {
         }
         match res {
             Ok(()) if keep.guard.accepted() => {
-                let by_option = keep.option.is_some();
-                self.record_default_mode(by_option).await;
+                let (mode, by_option) = (keep.mode, keep.option.is_some());
+                self.record_required_mode(mode, by_option).await;
             }
             Ok(()) => self.send_mode_reset().await,
             // The `Closed` event follows.
@@ -1279,14 +1282,12 @@ impl EventLoop {
         }
     }
 
-    /// The agent accepted the reset: the stored snapshot says `default` again.
-    async fn record_default_mode(&mut self, by_option: bool) {
+    /// The agent accepted the reset: the stored snapshot says `mode` again.
+    async fn record_required_mode(&mut self, mode: &str, by_option: bool) {
         let Some(prev) = &self.config else {
             return;
         };
-        let Some(next) =
-            config_snapshot::mode_was_set(prev, ANTIGRAVITY_PERMISSION_MODE, by_option)
-        else {
+        let Some(next) = config_snapshot::mode_was_set(prev, mode, by_option) else {
             return;
         };
         let turn = self.turn.clone();
@@ -1312,7 +1313,7 @@ impl EventLoop {
         }
     }
 
-    /// The session cannot be kept in `default` mode: it ends like any protocol error (S13 / S22 /
+    /// The session cannot be kept in its required mode: it ends like any protocol error (S13 / S22 /
     /// S23, then the process is stopped), so nothing runs in a mode the user did not choose.
     async fn fail_mode(&mut self, why: &str) {
         let mut rules = Rules::new();
@@ -2146,7 +2147,7 @@ impl SessionRuntime {
     /// S01 `session.created` (committed before the spawn) → spawn + `initialize` →
     /// `session.capabilities_detected` → `session/new` → the requested permission mode, if any
     /// (P3-10b: `session/set_mode`, or the agent's `mode` config option; always `default` for a
-    /// built-in Antigravity id, P3-12) →
+    /// built-in Antigravity id, P3-12, and always `read-only` or `default` for a review session) →
     /// `session.config_reported{session_ready}` + S02 `starting → idle` in one transaction. Any
     /// failure after S01 writes S03 `starting → failed (launch_failed)` with outcome `failed`
     /// (row A5; a requested mode the agent does not offer: `permission_mode_unavailable`, refused
@@ -2367,20 +2368,36 @@ impl SessionRuntime {
 
         // P3-10b: the requested permission mode, before the session is ready (never after S02:
         // the first prompt would run in the agent's default mode). Only `mode` is ever set.
-        let antigravity = is_antigravity_id(cfg.adapter_id.as_str());
-        let requested_mode = if antigravity {
+        let kept_mode = if is_antigravity_id(cfg.adapter_id.as_str()) {
             Some(ANTIGRAVITY_PERMISSION_MODE)
+        } else if cfg.role == SessionRole::Review {
+            // In a mode that does not ask, `decide_reviewer` never sees the reviewer's writes: no
+            // such mode, no review (never `cfg.permission_mode` or the agent's own default).
+            let Some(mode) = config_snapshot::reviewer_mode(&session_info) else {
+                let message = format!(
+                    "{} offers neither mode read-only nor mode default, so AgentDock cannot make \
+                     it ask before it changes files; the review did not start",
+                    cfg.adapter_id.as_str()
+                );
+                let f = failure("permission_mode_unavailable", &message);
+                let message = f.0.message.clone().unwrap_or_default();
+                give_up(SessionOutcome::Failed, Some(f)).await?;
+                return Err(OrchestratorError::LaunchFailed(message));
+            };
+            Some(mode)
         } else {
-            cfg.permission_mode.as_deref()
+            None
         };
+        let requested_mode = kept_mode.or(cfg.permission_mode.as_deref());
         let original =
             config_snapshot::current_mode(&session_info).filter(|m| Some(*m) != requested_mode);
-        if let Some(original) = original.filter(|_| antigravity) {
+        if let Some((original, required)) = original.zip(kept_mode) {
             tracing::warn!(
                 adapter_id = %cfg.adapter_id.as_str(),
                 session_id = %cfg.session_id.as_str(),
                 mode = ?ctx.clean(original, bound::CONFIG_VALUE, &mut Rules::new()),
-                "the agent started in another mode; switching to default"
+                required,
+                "the agent started in another mode; switching to the required one"
             );
         }
         let mut mode_target = None;
@@ -2534,8 +2551,9 @@ impl SessionRuntime {
             governor_cancel_tx,
             config: Some(config),
             dispatch_gate: cfg.dispatch_gate,
-            keep_mode: antigravity.then(|| KeepMode {
-                guard: ModeGuard::new(ANTIGRAVITY_PERMISSION_MODE),
+            keep_mode: kept_mode.map(|mode| KeepMode {
+                guard: ModeGuard::new(mode),
+                mode,
                 option: mode_target,
                 reset: None,
             }),
@@ -2583,7 +2601,7 @@ impl SessionRuntime {
     }
 
     /// Whether a prompt was handed over whose turn has not started, for example because the
-    /// agent is not back in `default` mode. Read it **before** the session state: S05 is
+    /// agent is not back in its required mode. Read it **before** the session state: S05 is
     /// committed before the prompt stops waiting.
     #[must_use]
     pub fn prompt_waiting(&self) -> bool {

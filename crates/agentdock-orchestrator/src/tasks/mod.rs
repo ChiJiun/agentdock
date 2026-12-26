@@ -872,7 +872,7 @@ impl TaskService {
     /// `repair`, session `active` or `awaiting_permission`; ACP `session/cancel`, a pending
     /// approval is cancelled by P4-3 §5A row C2). The task keeps its state (`awaiting_approval`
     /// returns to `running` through that row's T17), no session is closed and no process ends.
-    /// A prompt whose turn has not started (the session waits for the agent's `default` mode)
+    /// A prompt whose turn has not started (the session waits for the agent's required mode)
     /// is withdrawn: it is never sent.
     ///
     /// The task lock covers only the lookup: `cancel` runs after it is released, so a

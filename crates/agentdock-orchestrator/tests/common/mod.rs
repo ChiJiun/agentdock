@@ -314,6 +314,10 @@ pub async fn gone_within(limit: Duration, mut alive: impl FnMut() -> bool) -> bo
 
 pub const ADAPTER: &str = "mock-agent";
 
+/// The mock offers no modes by itself, and a review session starts only in an agent that offers
+/// `read-only` or `default`.
+pub const REVIEWER_MODES: [&str; 2] = ["--modes", "default,plan"];
+
 thread_local! {
     static OWN_DB: Cell<bool> = const { Cell::new(false) };
 }

@@ -230,6 +230,7 @@ describe('AdapterSettings', () => {
     expect(saved[0]!.shownDigests).toEqual({ claude: preview.digest });
     // The report predates the save: it no longer describes the saved mode.
     expect(row(page).textContent).toContain('Saved mode: none');
+    expect(row(page).textContent).toContain('For review sessions AgentDock sets a mode itself');
     expect(row(page).textContent).not.toContain(en['adapters.mode.unavailable'].replace('{mode}', 'acceptEdits'));
   });
 

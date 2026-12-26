@@ -53,6 +53,19 @@ pub(crate) fn mode_option<'a>(
         .find(|o| o.values.iter().any(|v| v == value))
 }
 
+/// The modes a review session may run in, best first: Codex's `read-only`, then the `default` of
+/// Claude Code, both of which ask before they change anything. Exact ids, whatever the adapter is
+/// called: a user names adapters freely.
+const REVIEWER_MODES: [&str; 2] = ["read-only", "default"];
+
+/// The mode AgentDock sets for a review session, out of what `session/new` offers (`modes` or a
+/// `mode` config option). `None`: the agent offers none of them and must not review.
+pub(crate) fn reviewer_mode(info: &NewSessionInfo) -> Option<&'static str> {
+    REVIEWER_MODES.into_iter().find(|mode| {
+        info.available_modes.iter().any(|m| m.id == *mode) || mode_option(info, mode).is_some()
+    })
+}
+
 /// `currentValue` of the first `session/new` option of `category`; `unknown` when there is no
 /// such option or it has no current select value.
 fn option_value(options: &[ConfigOptionView], category: &str) -> ConfigValue {
@@ -102,7 +115,7 @@ pub fn snapshot_at_ready(
     }
 }
 
-/// The snapshot after AgentDock set `mode` again during the session (P3-12), with the source of
+/// The snapshot after AgentDock set `mode` again during the session (`ModeGuard`), with the source of
 /// the mechanism that set it; `None` when it already says so.
 pub(crate) fn mode_was_set(
     prev: &SessionConfigReportedPayload,
@@ -236,6 +249,58 @@ mod tests {
 
     fn value(v: &ConfigValue) -> (ConfigValueStatus, Option<&str>, Option<ConfigValueSource>) {
         (v.status, v.value.as_deref(), v.source)
+    }
+
+    fn offering(modes: &[&str], options: Vec<ConfigOptionView>) -> NewSessionInfo {
+        let mut i = info(false, options);
+        i.available_modes = modes
+            .iter()
+            .map(|id| ModeView {
+                id: (*id).into(),
+                name: (*id).into(),
+            })
+            .collect();
+        i
+    }
+
+    #[test]
+    fn a_reviewer_gets_an_asking_mode_the_agent_offers() {
+        let claude = [
+            "auto",
+            "default",
+            "acceptEdits",
+            "plan",
+            "bypassPermissions",
+        ];
+        let codex = ["agent", "workspace-write", "read-only", "agent-full-access"];
+        assert_eq!(reviewer_mode(&offering(&claude, vec![])), Some("default"));
+        assert_eq!(reviewer_mode(&offering(&codex, vec![])), Some("read-only"));
+        assert_eq!(
+            reviewer_mode(&offering(&["default", "read-only"], vec![])),
+            Some("read-only")
+        );
+        // Offered by the `mode` config option only.
+        let by_option = |values: &[&str]| offering(&[], vec![option("m", "mode", "auto", values)]);
+        assert_eq!(reviewer_mode(&by_option(&claude)), Some("default"));
+        assert_eq!(reviewer_mode(&by_option(&codex)), Some("read-only"));
+    }
+
+    #[test]
+    fn a_reviewer_gets_no_other_mode() {
+        for modes in [
+            &[][..],
+            &["ask", "code"],
+            &["Default", "Read-Only", "readonly", "default ", ""],
+            &["auto", "agent", "workspace-write", "plan", "acceptEdits"],
+        ] {
+            assert_eq!(reviewer_mode(&offering(modes, vec![])), None, "{modes:?}");
+            let by_option = vec![option("m", "mode", "auto", modes)];
+            assert_eq!(reviewer_mode(&offering(&[], by_option)), None, "{modes:?}");
+        }
+        for category in ["Mode", "model", "speed"] {
+            let other = vec![option("mode", category, "x", &["default", "read-only"])];
+            assert_eq!(reviewer_mode(&offering(&[], other)), None, "{category}");
+        }
     }
 
     #[test]

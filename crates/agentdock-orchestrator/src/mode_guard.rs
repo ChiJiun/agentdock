@@ -1,6 +1,7 @@
-//! Keeps an Antigravity session in `default` mode (P3-12 §1): which `session/update`s count as
-//! leaving it, how often that is allowed, and when a reset is due. Pure; the event loop of
-//! `session_runtime` sends the reset and ends the session.
+//! Keeps a session in the mode AgentDock requires: `default` for Antigravity (P3-12 §1), an asking
+//! mode for every review session (P3-10 §1). Which `session/update`s count as leaving it, how
+//! often that is allowed, and when a reset is due. Pure; the event loop of `session_runtime` sends
+//! the reset and ends the session.
 
 use serde_json::Value;
 
