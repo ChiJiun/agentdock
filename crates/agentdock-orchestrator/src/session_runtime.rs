@@ -82,6 +82,7 @@ use crate::client_fs::{ClientFsService, FsHook};
 use crate::config_snapshot;
 use crate::error::{DispatchRefusal, OrchestratorError};
 use crate::mode_guard::ModeGuard;
+use crate::reported_changes::{ReportedCall, ReportedCalls};
 
 /// Flush timer of the event loop (`governor.tick`).
 const TICK: Duration = Duration::from_millis(50);
@@ -122,6 +123,9 @@ pub struct PermissionContext {
     pub options: Vec<PermissionOptionView>,
     /// `_meta` of the request, untrusted.
     pub meta: Option<Value>,
+    /// The changes earlier updates of this tool call reported, untrusted and for display only: it
+    /// must never reach the classifier or a policy rule (#253).
+    pub reported: Option<ReportedCall>,
     pub connection: Arc<AcpConnection>,
 }
 
@@ -848,6 +852,8 @@ struct EventLoop {
     keep_mode: Option<KeepMode>,
     /// Waits until the session is back in `default` mode.
     deferred: Option<PromptJob>,
+    /// Of the running turn only (#253).
+    reported: ReportedCalls,
 }
 
 enum Next {
@@ -1100,6 +1106,9 @@ impl EventLoop {
             Some(k) => batch.iter().filter_map(|u| k.guard.observe(u)).collect(),
             None => Vec::new(),
         };
+        for update in &batch {
+            self.reported.observe(update);
+        }
         let turn = self.turn.clone();
         let now = self.now_ms();
         // `config` is the last snapshot written to the store: a snapshot that was not written
@@ -1339,6 +1348,10 @@ impl EventLoop {
         }
         match self.turn.clone() {
             Some(turn_id) => {
+                let reported = tool_call
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .and_then(|id| self.reported.for_call(id));
                 let ctx = PermissionContext {
                     task_id: shared.ctx.task.clone(),
                     session_id: shared.ctx.session.clone(),
@@ -1347,6 +1360,7 @@ impl EventLoop {
                     tool_call,
                     options,
                     meta,
+                    reported,
                     connection: Arc::clone(&shared.conn),
                 };
                 let handler = Arc::clone(&shared.handler);
@@ -1415,6 +1429,7 @@ impl EventLoop {
     }
 
     fn set_turn(&mut self, turn: Option<TurnId>) {
+        self.reported.clear();
         self.shared.set_current_turn(turn.clone());
         self.turn = turn;
     }
@@ -2502,6 +2517,7 @@ impl SessionRuntime {
                 reset: None,
             }),
             deferred: None,
+            reported: ReportedCalls::default(),
         };
         tokio::spawn(event_loop.run(rx, cmd_rx, governor_cancels));
         Ok(SessionRuntime {

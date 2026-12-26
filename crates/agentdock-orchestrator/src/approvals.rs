@@ -2046,6 +2046,7 @@ impl ApprovalService {
             tool_call,
             options,
             meta,
+            reported: _,
             connection,
         } = ctx;
         // §5 step 6: a pending approval keeps only a weak reference.

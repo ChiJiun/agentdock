@@ -26,6 +26,8 @@
 //!   commit through `execute_guarded`, and read-only push reconciliation.
 //! - [`publish_pr`] (P7-2b): [`PublishService::create_pr`] through `execute_guarded` and the user's
 //!   `gh`, which looks for an open PR of the branch first, and its read-only reconciliation.
+//! - [`reported_changes`] (#253): what the agent reported about a tool call before it asked for
+//!   permission, for the approval card only.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -46,6 +48,7 @@ pub mod project_tier;
 pub mod projects;
 pub mod publish;
 pub mod publish_pr;
+pub mod reported_changes;
 pub mod session_runtime;
 pub mod tasks;
 pub mod trust_gate;
