@@ -1,8 +1,12 @@
 # Dogfood log
 
-> **繁中摘要**：說明 #51 試用期怎麼進行、什麼算「真實開發任務」、「人工介入」如何計算，以及 gate 8 清單。數字由 app 從事件紀錄算出（設定 → 試用紀錄），不另外儲存，也沒有任何額度或成本估算。事件紀錄看不出來的事（是不是真實任務、有沒有遺失資料或意外覆寫）由你手動記在 `log-template.md` 的副本。
+> **繁中摘要**：說明 #51 試用期怎麼進行、什麼算「真實開發任務」、「人工介入」如何計算，以及 gate 8 清單。數字由 app 從事件紀錄算出（設定 → 試用紀錄），不另外儲存，也沒有任何額度或成本估算。事件紀錄看不出來的事（是不是真實任務、有沒有遺失資料或意外覆寫）由你手動記在 `log-template.md` 的副本。開始試用前，先照 [real-agent-walkthrough.md](real-agent-walkthrough.md) 走一遍。
 
 Issue: [#51](https://github.com/ChiJiun/agentdock/issues/51) (release gate 8 and the self-hosting gate). Packet: [P9-2](../tasks/P9-2-alpha-dogfood-log.md). Definitions in code: `crates/agentdock-core/src/metrics.rs`.
+
+## Before the dogfood period
+
+Walk through [real-agent-walkthrough.md](real-agent-walkthrough.md) (P9-2b) with Claude Code and with Codex. Its test tasks are not real tasks. Only the owner fills in its results.
 
 ## How to run the dogfood period
 
