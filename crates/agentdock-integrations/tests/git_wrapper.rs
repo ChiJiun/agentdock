@@ -588,6 +588,154 @@ async fn nested_repo_filter_is_refused_and_not_executed() {
     );
 }
 
+/// Overwrites `bytes` at `offset` (24: mode, 40: object id) of the index entry `name`, the way an
+/// agent that only writes files does. The trailing checksum is left stale: git verifies it in
+/// `fsck` only.
+fn patch_index_entry(repo: &Path, name: &str, offset: usize, bytes: &[u8]) {
+    let path = repo.join(".git").join("index");
+    let mut index = std::fs::read(&path).unwrap();
+    let name = [name.as_bytes(), b"\0"].concat();
+    // Version 2 and 3: 62 bytes of stat data, id and flags, 2 more for a skip-worktree entry.
+    let at = (12..index.len() - name.len())
+        .find(|p| index[*p..].starts_with(&name))
+        .unwrap();
+    let len = name.len() - 1;
+    let flags = |p: usize| usize::from(u16::from_be_bytes([index[p], index[p + 1]]));
+    let start = if flags(at - 2) == len {
+        at - 62
+    } else {
+        assert_eq!(flags(at - 4), 0x4000 | len, "not an index entry");
+        at - 64
+    };
+    index[start + offset..start + offset + bytes.len()].copy_from_slice(bytes);
+    std::fs::write(&path, index).unwrap();
+}
+
+fn plain_out(repo: &Path, args: &[&str]) -> std::process::Output {
+    plain_git(repo).args(IDENT).args(args).output().unwrap()
+}
+
+fn plain_line(repo: &Path, args: &[&str]) -> String {
+    let out = plain_out(repo, args);
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// git takes any index entry with the type bits 160000 for a submodule, whatever its other mode
+/// bits are, and `ls-files --stage` prints the mode as it is stored.
+#[tokio::test]
+async fn a_gitlink_with_other_mode_bits_is_checked_too() {
+    let env = setup().await;
+    let repo = env.cwd.as_path();
+    let guarded = env.root.join("mode-guarded.marker");
+    let control = env.root.join("mode-control.marker");
+    nested_repo_with_filter(&env, &guarded);
+    let filter = |m: &Path| {
+        plain_line(
+            &repo.join("sub"),
+            &["config", "--local", "filter.x.clean", &marker_cmd(m)],
+        )
+    };
+    for mode in [0o160644u32, 0o160777, 0o37777760000] {
+        patch_index_entry(repo, "sub", 24, &mode.to_be_bytes());
+        filter(&guarded);
+        for args in [
+            &["status", "--porcelain=v2"][..],
+            &["add", "-A"],
+            &["diff", "HEAD"],
+        ] {
+            let r = env.git.run(&env.cwd, args, TIMEOUT_DEFAULT).await;
+            assert!(
+                matches!(&r, Err(GitError::UntrustedRepoConfig(e)) if e.iter().any(
+                    |x| x.key == "filter.x.clean" && x.submodule.as_deref() == Some("sub")
+                )),
+                "{mode:o} {args:?}: {r:?}"
+            );
+        }
+        assert!(!guarded.exists(), "{mode:o}: the submodule's filter ran");
+
+        // Control: the index holds that mode, and plain git runs the filter with it.
+        let listed = plain_line(repo, &["ls-files", "--stage", "sub"]);
+        assert!(listed.starts_with(&format!("{mode:o} ")), "{listed}");
+        filter(&control);
+        plain_line(repo, &["status", "--porcelain=v2"]);
+        assert!(control.exists(), "{mode:o}: control: no filter ran");
+        std::fs::remove_file(&control).unwrap();
+    }
+}
+
+/// `add -A` leaves a sparse directory entry alone, `ls-files` expands it: with one that names a
+/// malformed tree only the listing fails, and the gitlinks next to it stay unknown.
+#[tokio::test]
+async fn an_index_git_cannot_list_refuses_the_call() {
+    let env = setup().await;
+    let repo = env.cwd.as_path();
+    let guarded = env.root.join("list-guarded.marker");
+    let control = env.root.join("list-control.marker");
+    std::fs::create_dir(repo.join("zz")).unwrap();
+    std::fs::write(repo.join("zz").join("z.txt"), "z\n").unwrap();
+    plain_line(repo, &["add", "-A"]);
+    nested_repo_with_filter(&env, &control);
+    plain_line(
+        repo,
+        &["sparse-checkout", "set", "--cone", "--sparse-index", "keep"],
+    );
+
+    let objects = env.root.join("objects");
+    std::fs::write(&objects, "bad").unwrap();
+    let bad = plain_line(
+        repo,
+        &[
+            "hash-object",
+            "-t",
+            "tree",
+            "--literally",
+            "-w",
+            &fwd(&objects),
+        ],
+    );
+    let zz = plain_line(repo, &["rev-parse", "HEAD:zz"]);
+    let tree = plain_line(repo, &["ls-tree", "HEAD"]).replace(&zz, &bad);
+    std::fs::write(&objects, tree + "\n").unwrap();
+    let out = plain_git(repo)
+        .arg("mktree")
+        .stdin(std::fs::File::open(&objects).unwrap())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let tree = String::from_utf8(out.stdout).unwrap();
+    let commit = plain_line(repo, &["commit-tree", "-m", "x", tree.trim()]);
+    plain_line(repo, &["update-ref", "HEAD", &commit]);
+    let id: Vec<u8> = (0..bad.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&bad[i..i + 2], 16).unwrap())
+        .collect();
+    patch_index_entry(repo, "zz/", 40, &id);
+    let index = std::fs::read(repo.join(".git").join("index")).unwrap();
+    let _ = std::fs::remove_file(&control);
+
+    // Control: the listing fails, and plain git runs the submodule's filter all the same.
+    let listing = plain_out(repo, &["ls-files", "--stage", "-z", "--", ":/"]);
+    assert!(!listing.status.success(), "{listing:?}");
+    plain_line(repo, &["add", "-A"]);
+    assert!(control.exists(), "control: no filter ran");
+    std::fs::write(repo.join(".git").join("index"), index).unwrap();
+
+    plain_line(
+        &repo.join("sub"),
+        &["config", "--local", "filter.x.clean", &marker_cmd(&guarded)],
+    );
+    for args in [
+        &["add", "-A"][..],
+        &["status", "--porcelain=v2"],
+        &["rev-parse", "--verify", "HEAD"],
+    ] {
+        let r = env.git.run(&env.cwd, args, TIMEOUT_DEFAULT).await;
+        assert!(matches!(r, Err(GitError::Failed { .. })), "{args:?}: {r:?}");
+    }
+    assert!(!guarded.exists(), "the submodule's filter ran");
+}
+
 #[tokio::test]
 async fn local_hooks_path_and_pager_are_refused_and_nothing_runs() {
     let env = setup().await;
