@@ -157,20 +157,21 @@ fn first_rejection(ev: &mut Ev) -> Option<(u64, String)> {
         e["seq"] = json!(i + 1);
     }
     let dir = common::temp_dir();
-    let store = Store::open(common::opts(&dir)).unwrap();
-    for e in ev.iter() {
-        let seq = e["seq"].as_u64().unwrap();
-        let env: EventEnvelope = match serde_json::from_value(e.clone()) {
-            Ok(env) => env,
-            Err(err) => return Some((seq, format!("decode: {err}"))),
-        };
-        match store.replay_fixture_event(env) {
-            Ok(()) => {}
-            Err(Error::Rejected(m)) => return Some((seq, m)),
-            Err(other) => panic!("seq {seq}: not a rejection: {other:?}"),
-        }
+    let opts = common::opts(&dir);
+    common::seed_db(&opts.path);
+    let store = Store::open(opts).unwrap();
+    let (mut seq, mut undecodable) = (0, None);
+    let decoded = ev.iter().map_while(|e| {
+        seq = e["seq"].as_u64().unwrap();
+        serde_json::from_value::<EventEnvelope>(e.clone())
+            .map_err(|err| undecodable = Some(format!("decode: {err}")))
+            .ok()
+    });
+    match store.replay_fixture_events(decoded) {
+        Ok(()) => undecodable.map(|m| (seq, m)),
+        Err(Error::Rejected(m)) => Some((seq, m)),
+        Err(other) => panic!("seq {seq}: not a rejection: {other:?}"),
     }
-    None
 }
 
 /// Applies `edit` to `fixture`, replays it, and requires the first refusal at `seq` naming `want`.

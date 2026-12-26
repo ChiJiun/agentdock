@@ -49,7 +49,10 @@ use common::task_fx::{
     git_ok, is_task_change, prompt_text, prompts, runtime, session_change as session_moved,
     task_change_to, task_changes, tc, Fx as TaskFx, Opts, LONG,
 };
-use common::{all_events, append_to, assert_replays, session_change, task_change, TempDir};
+use common::{
+    all_events, append_to, assert_replays, migrate_own_db, seed_db, session_change, task_change,
+    TempDir,
+};
 use serde_json::json;
 
 const SHA: &str = "2222222222222222222222222222222222222222";
@@ -82,8 +85,10 @@ impl Fx {
             .collect();
         let last = events[lines - 1].clone();
         let dir = TempDir::new("ci-store");
+        let path = dir.path().join("事件 store.db");
+        seed_db(&path);
         let store = Store::open(OpenOptions {
-            path: dir.path().join("事件 store.db"),
+            path,
             authority: AuthorityId::local(),
         })
         .unwrap();
@@ -100,9 +105,8 @@ impl Fx {
 
     /// The next `lines` lines of the fixture. Only before this test appended events of its own.
     fn replay(&mut self, lines: usize) {
-        for env in self.rest.by_ref().take(lines) {
-            self.store.replay_fixture_event(env).unwrap();
-        }
+        let next = self.rest.by_ref().take(lines);
+        self.store.replay_fixture_events(next).unwrap();
     }
 
     fn state(&self) -> TaskState {
@@ -1394,6 +1398,7 @@ async fn stale_ci_from_previous_round_ignored() {
 
 #[test]
 fn restart_in_ci_marks_unknown_then_repolls() {
+    migrate_own_db();
     let rt = runtime();
     let mut fx = rt.block_on(async {
         let fx = PrFx::published("ci-restart").await;
@@ -1892,6 +1897,7 @@ async fn ci_send_back_ignores_the_repair_limit() {
 /// Rounds of another phase and of an earlier start of the app count too.
 #[test]
 fn repair_count_survives_restart() {
+    migrate_own_db();
     let rt = runtime();
     let (mut fx, calls) = rt.block_on(async {
         let mut fx = PrFx::published("ci-count").await;
@@ -2631,6 +2637,7 @@ async fn status_keeps_the_phase_while_an_approval_is_open() {
 
 #[test]
 fn status_after_restart_names_the_pull_request_and_open_operations() {
+    migrate_own_db();
     let rt = runtime();
     let (mut fx, lost) = rt.block_on(async {
         let fx = PrFx::published("status-restart").await;

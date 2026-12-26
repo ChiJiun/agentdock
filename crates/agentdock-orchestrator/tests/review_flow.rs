@@ -39,7 +39,7 @@ use agentdock_orchestrator::{
 };
 use common::pr_fx::PrFx;
 use common::task_fx::*;
-use common::{all_events, assert_replays, force_kill_image, task_change, TempDir};
+use common::{all_events, assert_replays, force_kill_image, migrate_own_db, task_change, TempDir};
 use tokio::sync::Notify;
 
 const MERGEABLE: &str = r#"{"verdict":"mergeable","blocking":[],"suggestions":[]}"#;
@@ -2986,6 +2986,7 @@ async fn a_resend_holds_only_its_own_rounds_note_and_findings() {
 /// the same category in the next round is a real repeat: T31.
 #[test]
 fn undelivered_blocking_findings_are_resent_after_restart() {
+    migrate_own_db();
     let blocking = BLOCKING.replace(
         r#""suggestions":[]"#,
         r#""suggestions":[{"title":"Rename it","category":"style","detail":"clearer"}]"#,

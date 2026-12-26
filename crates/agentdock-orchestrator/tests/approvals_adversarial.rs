@@ -164,6 +164,7 @@ fn env_with(tag: &str, projector: impl FnOnce(&Path) -> Option<Box<dyn Projector
         path: app_data.join("事件 store.db"),
         authority: AuthorityId::local(),
     };
+    seed_db(&opts.path);
     let store = match projector(&workdir) {
         Some(p) => Store::open_with(opts, p, MIGRATIONS),
         None => Store::open(opts),
@@ -1938,6 +1939,7 @@ async fn shutdown_when_agent_never_ends_turn() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restart_invalidates_pending() {
+    migrate_own_db();
     let h = harness("restart", Rules::None);
     let probe = Arc::new(Probe {
         inner: Arc::clone(&h.svc),

@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use agentdock_core::{AuthorityId, EventEnvelope, SessionId, SessionState, TaskId, TaskState};
 use agentdock_store::{NoopProjector, OpenOptions, Store, MIGRATIONS};
@@ -102,6 +103,27 @@ pub fn opts(dir: &TempDir) -> OpenOptions {
     }
 }
 
+/// Replays `events` in one transaction.
+pub fn replay(store: &Store, name: &str, events: &[EventEnvelope]) {
+    let mut seq = 0;
+    store
+        .replay_fixture_events(events.iter().cloned().inspect(|e| seq = e.seq))
+        .unwrap_or_else(|e| panic!("{name} seq {seq}: {e}"));
+}
+
+/// Writes the empty, fully migrated database to `path`, so opening it commits nothing. It is
+/// migrated once per test process and kept in memory. Not for tests of opening or migrating.
+pub fn seed_db(path: &Path) {
+    static MIGRATED: OnceLock<Vec<u8>> = OnceLock::new();
+    let bytes = MIGRATED.get_or_init(|| {
+        let dir = temp_dir();
+        let opts = opts(&dir);
+        drop(Store::open(opts.clone()).unwrap());
+        std::fs::read(&opts.path).unwrap()
+    });
+    std::fs::write(path, bytes).unwrap();
+}
+
 /// Final task and session states of every task in the store, except `skip`'s entities.
 pub fn final_states(
     store: &Store,
@@ -156,6 +178,7 @@ pub fn copy_before_migration(path: &Path, marker: &str) -> TempDir {
         let rows = stmt.query_map([], |r| r.get(0)).unwrap();
         rows.map(Result::unwrap).collect()
     };
+    conn.execute_batch("BEGIN").unwrap();
     for table in tables {
         let columns: Vec<String> = {
             let mut stmt = conn
@@ -176,6 +199,7 @@ pub fn copy_before_migration(path: &Path, marker: &str) -> TempDir {
         ))
         .unwrap();
     }
+    conn.execute_batch("COMMIT").unwrap();
     conn.execute("DETACH DATABASE src", []).unwrap();
     dir
 }

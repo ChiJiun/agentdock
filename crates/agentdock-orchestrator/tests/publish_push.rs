@@ -45,7 +45,11 @@ use agentdock_orchestrator::{
 use agentdock_policy::path_scope::WorkspaceScope;
 use agentdock_policy::PolicyFile;
 use agentdock_store::{Error as StoreError, OpenOptions, Store};
-use common::{all_events, append_to, assert_replays, task_change, write_exec_script, TempDir};
+use common::task_fx::add_worktree;
+use common::{
+    all_events, append_to, assert_replays, migrate_own_db, path_dirs, seed_db, task_change,
+    write_exec_script, TempDir,
+};
 use serde_json::json;
 use tokio::sync::Notify;
 
@@ -178,10 +182,6 @@ fn home() -> Arc<Home> {
     home
 }
 
-fn path_dirs() -> Vec<PathBuf> {
-    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect()
-}
-
 fn git_exe() -> PathBuf {
     for d in path_dirs() {
         let c = d.join(if cfg!(windows) { "git.exe" } else { "git" });
@@ -288,9 +288,10 @@ impl Fx {
             &src,
             &["remote", "add", "origin", &format!("{HELPER_URL}{key}")],
         );
+        seed_db(&base.join("app data").join("事件 store.db"));
         let task = TaskId::generate();
         let mut fx = Fx::open(&base, task, ProjectId::generate(), None).await;
-        fx.mgr.create(&fx.plan).await.unwrap();
+        add_worktree(&fx.plan);
         fx.dir = Some(dir);
         let created = EventBody::TaskCreated(TaskCreatedPayload {
             objective: "P7-2a publish".into(),
@@ -1690,6 +1691,7 @@ async fn crash_child(point: EffectPoint) {
 
 /// Parent role: runs the child (test `name`) to its effect point, kills it, recovers (P2-6) and reconciles.
 async fn crash_and_reconcile(name: &str) -> (Fx, ReconcileFinding) {
+    migrate_own_db();
     let mut fx = Fx::new(name).await;
     fx.advance_to_pr().await;
     let dir = fx.dir.take().unwrap();

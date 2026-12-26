@@ -658,10 +658,6 @@ fn git_exe() -> PathBuf {
         .expect("git on PATH")
 }
 
-fn path_dirs() -> Vec<PathBuf> {
-    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect()
-}
-
 fn git_ok(dir: &Path, args: &[&str]) {
     let ok = std::process::Command::new(git_exe())
         .arg("-C")
@@ -727,6 +723,7 @@ impl Fx {
             )
             .unwrap(),
         );
+        seed_db(&app_data.join("store.db"));
         let store = Arc::new(
             Store::open(OpenOptions {
                 path: app_data.join("store.db"),

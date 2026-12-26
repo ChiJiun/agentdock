@@ -27,8 +27,9 @@ use agentdock_integrations::worktree::{WorktreeManager, WorktreePlan, WorktreeSt
 use agentdock_orchestrator::checks::{CheckService, CheckServiceError};
 use agentdock_policy::path_scope::WorkspaceScope;
 use agentdock_store::{ArtifactStore, OpenOptions, Store};
+use common::task_fx::add_worktree;
 use common::{all_events, append_to, assert_replays, force_kill_image, image_running, task_change};
-use common::{gone_within, install_exe, TempDir};
+use common::{gone_within, install_exe, migrate_own_db, path_dirs, seed_db, TempDir};
 use tokio_util::sync::CancellationToken;
 
 const SECRET: &str = "ghp_000000000000000000000000000000000000";
@@ -91,10 +92,6 @@ fn isolate_git_env() {
         std::env::set_var("GIT_CONFIG_GLOBAL", &global);
         path
     });
-}
-
-fn path_dirs() -> Vec<PathBuf> {
-    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect()
 }
 
 fn git_exe() -> PathBuf {
@@ -234,9 +231,10 @@ impl Fx {
         );
         let task = TaskId::generate();
         let plan = mgr.plan(src.to_str().unwrap(), &task).await.unwrap();
-        mgr.create(&plan).await.unwrap();
+        add_worktree(&plan);
         std::fs::create_dir_all(plan.path.join("sub 目錄")).unwrap();
 
+        seed_db(&app_data.join("事件 store.db"));
         let store = Arc::new(
             Store::open(OpenOptions {
                 path: app_data.join("事件 store.db"),
@@ -686,6 +684,7 @@ async fn artifact_failure_still_finishes() {
 /// check runs (only committed transactions are in them), then the copy is opened and recovered.
 #[tokio::test]
 async fn crash_mid_check_becomes_outcome_unknown() {
+    migrate_own_db();
     let fx = Fx::new("crash", |exe| vec![def(exe, &["sleep", "600"])]).await;
     let token = CancellationToken::new();
     let run = {
@@ -737,7 +736,12 @@ async fn crash_mid_check_becomes_outcome_unknown() {
 
 #[tokio::test]
 async fn busy_task_rejects_second_run() {
-    let fx = Fx::new("busy", |exe| vec![def(exe, &["sleep", "60"])]).await;
+    let fx = Fx::new("busy", |exe| {
+        let mut quick = def(exe, &["exit", "0"]);
+        quick.name = "quick".into();
+        vec![def(exe, &["sleep", "60"]), quick]
+    })
+    .await;
     let token = CancellationToken::new();
     let first = {
         let svc = fx.svc.clone();
@@ -753,7 +757,8 @@ async fn busy_task_rejects_second_run() {
     assert_eq!(fx.check_events().len(), 2, "the refused run wrote nothing");
     fx.assert_no_helper_left().await;
     // The task is free again once the first run has finished.
-    assert!(fx.run().await.is_ok());
+    let again = fx.svc.run(&fx.task, "quick", CancellationToken::new());
+    assert_eq!(again.await.unwrap().state, CheckFinishState::Passed);
 }
 
 #[tokio::test]

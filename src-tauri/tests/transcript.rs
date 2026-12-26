@@ -779,11 +779,10 @@ fn fixture_lines(name: &str) -> Vec<Value> {
 
 fn replay(temp: &Temp, name: &str) -> Store {
     let store = Store::open(temp.opts()).unwrap();
-    for line in fixture_lines(name) {
-        store
-            .replay_fixture_event(serde_json::from_value(line).unwrap())
-            .unwrap();
-    }
+    let events = fixture_lines(name).into_iter();
+    store
+        .replay_fixture_events(events.map(|line| serde_json::from_value(line).unwrap()))
+        .unwrap();
     store
 }
 
@@ -1004,11 +1003,10 @@ fn reattach_keeps_session_order() {
     let primary = "ses_01JDQ004000000000000000001";
     // Up to seq 14 the primary is disconnected; a review session starts, then the primary
     // reattaches (fixture seq 15-17).
-    for line in &lines[..14] {
-        store
-            .replay_fixture_event(serde_json::from_value(line.clone()).unwrap())
-            .unwrap();
-    }
+    let first = lines[..14].iter().cloned();
+    store
+        .replay_fixture_events(first.map(|line| serde_json::from_value(line).unwrap()))
+        .unwrap();
     append(
         &store,
         review_created("004", "ses_01JDQ004000000000000000002", primary),

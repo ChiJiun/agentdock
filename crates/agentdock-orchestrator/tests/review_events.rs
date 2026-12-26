@@ -65,6 +65,7 @@ fn harness(tag: &str) -> H {
     let workdir = dir.path().join("工作 tree");
     std::fs::create_dir_all(&workdir).unwrap();
     let workdir = long_path(&workdir);
+    seed_db(&app_data.join("事件 store.db"));
     let store = Store::open(OpenOptions {
         path: app_data.join("事件 store.db"),
         authority: AuthorityId::local(),

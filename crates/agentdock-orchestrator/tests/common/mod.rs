@@ -3,6 +3,7 @@
 //! Every process these helpers kill is one the test started.
 #![allow(dead_code)]
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -116,17 +117,28 @@ impl TempDir {
 }
 
 impl Drop for TempDir {
-    /// On Windows a file still open elsewhere (the store of a session task that is still ending,
-    /// an agent process that is still exiting) cannot be removed: retry for up to about 2 s each.
+    /// On Windows a file still open elsewhere (an agent process that is still exiting, the store
+    /// of a task that ends only with the test's runtime, after this drop) cannot be removed: a
+    /// thread retries for up to 10 s, so the test does not wait for something that waits for it.
     fn drop(&mut self) {
-        for dir in [self.0.clone(), self.exe_dir()] {
-            for _ in 0..40 {
-                if std::fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
+        let dirs = [self.0.clone(), self.exe_dir()];
+        let removed = move || {
+            let left = dirs
+                .iter()
+                .filter(|dir| std::fs::remove_dir_all(dir).is_err() && dir.exists());
+            left.count() == 0
+        };
+        if removed() {
+            return;
+        }
+        std::thread::spawn(move || {
+            for _ in 0..200 {
+                std::thread::sleep(Duration::from_millis(50));
+                if removed() {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(50));
             }
-        }
+        });
     }
 }
 
@@ -302,6 +314,58 @@ pub async fn gone_within(limit: Duration, mut alive: impl FnMut() -> bool) -> bo
 
 pub const ADAPTER: &str = "mock-agent";
 
+thread_local! {
+    static OWN_DB: Cell<bool> = const { Cell::new(false) };
+}
+
+/// First line of a test of crash recovery: the stores its thread opens create and migrate their
+/// own database file.
+pub fn migrate_own_db() {
+    OWN_DB.set(true);
+}
+
+/// Writes the empty, fully migrated database to `path`, so opening the store commits nothing
+/// (every commit waits for the disk). It is migrated once per test process and kept in memory.
+/// Does nothing after [`migrate_own_db`].
+pub fn seed_db(path: &Path) {
+    if OWN_DB.get() {
+        return;
+    }
+    static MIGRATED: OnceLock<Vec<u8>> = OnceLock::new();
+    let bytes = MIGRATED.get_or_init(|| {
+        let dir = TempDir::new("migrated");
+        let path = dir.path().join("migrated.db");
+        let authority = AuthorityId::local();
+        drop(
+            Store::open(OpenOptions {
+                path: path.clone(),
+                authority,
+            })
+            .unwrap(),
+        );
+        std::fs::read(path).unwrap()
+    });
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// The directories of PATH, on Windows those of the real `git.exe` first: Git for Windows puts a
+/// launcher on PATH (`<root>\cmd`, `<root>\bin`) that starts `<root>\mingw64\bin\git.exe`, so
+/// each git call of a fixture would start two processes.
+pub fn path_dirs() -> Vec<PathBuf> {
+    let dirs: Vec<PathBuf> =
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+    if !cfg!(windows) {
+        return dirs;
+    }
+    let real = dirs
+        .iter()
+        .filter(|d| d.join("git.exe").is_file())
+        .filter_map(|d| Some(d.parent()?.join("mingw64").join("bin")))
+        .find(|d| d.join("git.exe").is_file());
+    real.into_iter().chain(dirs).collect()
+}
+
 /// A store and an artifact directory in one temporary "app data" directory, plus one task in
 /// `preparing` (T01, T02) that sessions are launched for.
 pub struct Env {
@@ -320,8 +384,10 @@ impl Env {
     pub fn new(tag: &str) -> Env {
         let dir = TempDir::new(tag);
         let app_data = dir.path().join("app data");
+        let path = app_data.join("事件 store.db");
+        seed_db(&path);
         let store = Store::open(OpenOptions {
-            path: app_data.join("事件 store.db"),
+            path,
             authority: AuthorityId::local(),
         })
         .unwrap();
@@ -636,19 +702,23 @@ pub fn all_events(store: &Store) -> Vec<EventEnvelope> {
 /// keeps `seq` and `recorded_at`).
 pub fn assert_replays(store: &Store) {
     let dir = TempDir::new("replay");
+    let path = dir.path().join("replay.db");
+    seed_db(&path);
     let fresh = Store::open(OpenOptions {
-        path: dir.path().join("replay.db"),
+        path,
         authority: AuthorityId::local(),
     })
     .unwrap();
     let events = all_events(store);
     dump_events(&events);
-    for env in events {
-        let (seq, ty) = (env.seq, env.event_type.as_str().to_owned());
-        fresh
-            .replay_fixture_event(env)
-            .unwrap_or_else(|e| panic!("replay of seq {seq} ({ty}) rejected: {e}"));
-    }
+    let (mut seq, mut ty) = (0, String::new());
+    let stream = events.into_iter().inspect(|e| {
+        seq = e.seq;
+        ty = e.event_type.as_str().to_owned();
+    });
+    fresh
+        .replay_fixture_events(stream)
+        .unwrap_or_else(|e| panic!("replay of seq {seq} ({ty}) rejected: {e}"));
 }
 
 /// With `AGENTDOCK_EVENT_DUMP_DIR` set, writes the stream as one JSONL file there, for

@@ -56,9 +56,7 @@ fn acceptance_json_follows_latest_event_and_is_backfilled() {
         let dir = common::temp_dir();
         let path = common::opts(&dir).path;
         let store = Store::open(common::opts(&dir)).unwrap();
-        for env in fx.events.iter().cloned() {
-            store.replay_fixture_event(env).unwrap();
-        }
+        common::replay(&store, &fx.name, &fx.events);
         projected(&store, &want);
         store.rebuild_projections().unwrap();
         projected(&store, &want);

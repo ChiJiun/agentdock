@@ -30,8 +30,8 @@ fn shown_text(p: &PendingApproval) -> Option<String> {
 use agentdock_policy::{PolicyClass, PolicyFile, PolicyRule, RuleDecision};
 use agentdock_store::{Error as StoreError, OpenOptions, Store};
 use common::{
-    all_events, assert_replays, corrupt_tier, gone_within, image_running, register_project,
-    unique_mock_copy, TempDir,
+    all_events, assert_replays, corrupt_tier, gone_within, image_running, migrate_own_db,
+    register_project, seed_db, unique_mock_copy, TempDir,
 };
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
@@ -131,13 +131,15 @@ fn service(
 }
 
 fn setup_in(path: &Path, dir: Option<TempDir>, upto: usize, policy: Option<PolicyFile>) -> G {
+    seed_db(&db_path(path));
     let store = Arc::new(open_store(path));
     let mut task = None;
-    for line in FIXTURE_01.lines().take(upto) {
+    let prefix = FIXTURE_01.lines().take(upto).map(|line| {
         let env: EventEnvelope = serde_json::from_str(line).unwrap();
         task = env.task_id.clone();
-        store.replay_fixture_event(env).unwrap();
-    }
+        env
+    });
+    store.replay_fixture_events(prefix).unwrap();
     let clock = Arc::new(ManualClock(Mutex::new(Timestamp::now())));
     G {
         svc: service(&store, path, &clock, policy),
@@ -804,6 +806,7 @@ async fn push_without_clean_checkpoint_rejected() {
 /// Child role of `crash_after_started_is_not_rerun`: the user approves the push, the effect
 /// reports that it was entered and waits; the parent kills this process there.
 async fn crash_child(dir: PathBuf) {
+    migrate_own_db();
     let g = setup_in(&dir, None, IN_PR, None);
     let marker = g.marker.clone();
     let h = g.spawn(g.push(SHA2), move || async move {

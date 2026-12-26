@@ -30,7 +30,9 @@ use agentdock_orchestrator::checks::CheckService;
 use agentdock_orchestrator::{
     ApprovalService, NewTask, SessionConfig, SystemClock, TaskError, TaskTestHooks, DEFAULT_ACP_TTL,
 };
-use common::{all_events, assert_replays, force_kill_image, image_running, ADAPTER};
+use common::{
+    all_events, assert_replays, force_kill_image, image_running, migrate_own_db, path_dirs, ADAPTER,
+};
 use tokio::sync::Notify;
 
 use common::task_fx::*;
@@ -1413,6 +1415,7 @@ async fn session_outcome_follows_task_end() {
 
 #[test]
 fn restart_leaves_tasks_interrupted_and_resume_closes_old_session_first() {
+    migrate_own_db();
     let rt = runtime();
     let (mut fx, task, old) = rt.block_on(async {
         let fx = Fx::new("restart").await;
@@ -1458,6 +1461,7 @@ fn restart_leaves_tasks_interrupted_and_resume_closes_old_session_first() {
 
 #[test]
 fn abandon_interrupted_task_closes_sessions() {
+    migrate_own_db();
     let rt = runtime();
     let (mut fx, task, old) = rt.block_on(async {
         let fx = Fx::new("abandon").await;
@@ -1516,6 +1520,7 @@ async fn cancel_paused_task_writes_t46() {
 
 #[test]
 fn cancel_crashed_task_writes_t46() {
+    migrate_own_db();
     let rt = runtime();
     let (mut fx, task, old) = rt.block_on(async {
         let fx = Fx::new("t46-crashed").await;
@@ -1555,6 +1560,7 @@ fn latest_session_adapter(fx: &Fx, task: &TaskId) -> serde_json::Value {
 /// of `task.created` (the service that created the task is gone).
 #[test]
 fn trust_pause_restart_confirm_resume_launches() {
+    migrate_own_db();
     let rt = runtime();
     let (mut fx, task) = rt.block_on(async {
         let fx = Fx::with(
@@ -1600,6 +1606,7 @@ fn trust_pause_restart_confirm_resume_launches() {
 /// A task still `queued` (never prepared) at a restart is scheduled and launched afterwards.
 #[test]
 fn queued_task_after_restart_is_launched() {
+    migrate_own_db();
     let rt = runtime();
     let (mut fx, task) = rt.block_on(async {
         let fx = Fx::new("queued-restart").await;
@@ -4349,6 +4356,7 @@ async fn withdrawn_handoff_is_resent_by_the_next_resume() {
 /// the resume after the restart gets the failures with its handoff.
 #[test]
 fn undelivered_repair_prompt_is_resent_after_restart() {
+    migrate_own_db();
     let rt = runtime();
     let (reached, _release, hold) = gate_first();
     let (mut fx, task, old) = rt.block_on(async {
