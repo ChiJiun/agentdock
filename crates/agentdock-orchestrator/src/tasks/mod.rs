@@ -386,6 +386,8 @@ pub struct TaskTestHooks {
     pub before_ensure: Option<TestHookFn>,
     /// Awaited in `coding_turn`, between its look at the waiting prompts and at the session state.
     pub coding_turn_between_reads: Option<TestHookFn>,
+    /// Awaited in `stop_turn`, between its lookup and the withdrawal or cancel.
+    pub stop_turn_after_lookup: Option<TestHookFn>,
     /// Awaited in `hand_over` right after it released the task lock, before the opening prompt is
     /// written.
     pub after_hand_over_unlock: Option<TestHookFn>,
@@ -871,7 +873,7 @@ impl TaskService {
     /// approval is cancelled by P4-3 §5A row C2). The task keeps its state (`awaiting_approval`
     /// returns to `running` through that row's T17), no session is closed and no process ends.
     /// A prompt whose turn has not started (the session waits for the agent's `default` mode)
-    /// is withdrawn instead: it is never sent.
+    /// is withdrawn: it is never sent.
     ///
     /// The task lock covers only the lookup: `cancel` runs after it is released, so a
     /// concurrent pause or cancel (which holds the lock while it closes the session) cannot wait
@@ -887,15 +889,20 @@ impl TaskService {
         let turn = self.coding_turn(task).await?.ok_or(TaskError::NoLiveTurn)?;
         drop(guard);
         let rt = turn.rt.ok_or(TaskError::NoLiveTurn)?;
-        if turn.waiting {
-            rt.withdraw_waiting().await?;
-        } else if matches!(
+        if let Some(hook) = &self.inner.hooks.stop_turn_after_lookup {
+            hook().await;
+        }
+        let running = matches!(
             turn.state,
             SessionState::Active | SessionState::AwaitingPermission
-        ) {
-            rt.cancel().await?;
-        } else {
+        );
+        if !turn.waiting && !running {
             return Err(TaskError::NoLiveTurn);
+        }
+        // Nothing left to withdraw: the prompt seen at the lookup has started its turn since.
+        let started = turn.waiting && !rt.withdraw_waiting().await?;
+        if running || started {
+            rt.cancel().await?;
         }
         Ok(())
     }

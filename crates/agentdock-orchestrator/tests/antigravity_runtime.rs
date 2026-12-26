@@ -401,6 +401,34 @@ async fn withdrawn_prompts_never_reach_the_agent() {
     s.close().await;
 }
 
+/// The turn that runs while the withdrawn prompt waits behind it is not the withdrawn one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn withdrawing_a_prompt_leaves_the_running_turn_alone() {
+    let s = launch_agy("agy-behind", "1.5.30;start=default").await;
+    let behind = async {
+        s.wait("the first turn", |s| {
+            !s.rt().prompt_waiting() && s.env.session_state(&s.sid) == SessionState::Active
+        })
+        .await;
+        let withdraw = async {
+            assert!(s.rt().withdraw_waiting().await.unwrap());
+            assert!(!s.rt().prompt_waiting());
+            assert_eq!(s.env.session_state(&s.sid), SessionState::Active);
+        };
+        tokio::join!(s.prompt("SAY: behind"), withdraw).0
+    };
+    let (running, behind) = tokio::join!(s.prompt("TICKS: 20 100"), behind);
+    assert_eq!(running.unwrap(), StopReason::EndTurn);
+    assert!(
+        matches!(behind, Err(OrchestratorError::Withdrawn)),
+        "{behind:?}"
+    );
+    let calls = s.received();
+    assert_eq!(count(&calls, "session/cancel"), 0, "{calls:?}");
+    assert_eq!(count(&calls, "session/prompt"), 1, "{calls:?}");
+    s.close().await;
+}
+
 /// The reset is refused while an approval waits: it is cancelled before the session fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refused_reset_closes_the_pending_approval() {
@@ -903,6 +931,16 @@ impl Fx {
         rows.last().is_some_and(|s| s.state == SessionState::Idle)
     }
 
+    /// The last turn ends `cancelled` and the task keeps running.
+    async fn wait_stopped(&self, task: &TaskId) {
+        self.wait("the stopped turn's end", |fx| fx.sessions_idle(task))
+            .await;
+        let evs = all_events(&self.store);
+        let ended = evs.iter().rfind(|e| e.payload["trigger"] == "turn_ended");
+        assert_eq!(ended.unwrap().payload["stop_reason"], "cancelled");
+        assert_eq!(self.state(task), TaskState::Running);
+    }
+
     fn state(&self, task: &TaskId) -> TaskState {
         self.store.task(task).unwrap().unwrap().state
     }
@@ -1363,18 +1401,13 @@ async fn task_can_be_resumed_after_a_failed_reset() {
     fx.finish(&task).await;
 }
 
-/// One armed call of `coding_turn_between_reads`: what the hook needs to start the waiting turn.
+/// One armed call of a hook: what it needs to start the waiting turn.
 type BetweenReads = Arc<Mutex<Option<(TaskService, Arc<Store>, SessionId, PathBuf)>>>;
 
-/// A task with a waiting prompt whose long turn starts between the two reads of the next
-/// `coding_turn`: the hook returns when the session is `active` and nothing waits any more.
-async fn starts_between_the_reads(
-    tag: &str,
-    mut hooks: TaskTestHooks,
-) -> (Fx, TaskId, BetweenReads) {
-    let armed = BetweenReads::default();
+/// Returns when the session is `active` and nothing waits any more.
+fn starts_the_waiting_turn(armed: &BetweenReads) -> agentdock_orchestrator::tasks::TestHookFn {
     let slot = armed.clone();
-    hooks.coding_turn_between_reads = Some(Arc::new(move || {
+    Arc::new(move || {
         let taken = slot.lock().unwrap().take();
         Box::pin(async move {
             let Some((svc, store, session, hold)) = taken else {
@@ -1390,7 +1423,22 @@ async fn starts_between_the_reads(
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
-    }));
+    })
+}
+
+/// A task with a waiting prompt whose long turn starts between the two reads of the next
+/// `coding_turn`.
+async fn starts_between_the_reads(
+    tag: &str,
+    mut hooks: TaskTestHooks,
+) -> (Fx, TaskId, BetweenReads) {
+    let armed = BetweenReads::default();
+    hooks.coding_turn_between_reads = Some(starts_the_waiting_turn(&armed));
+    let (fx, task) = long_prompt_waits(tag, hooks, &armed).await;
+    (fx, task, armed)
+}
+
+async fn long_prompt_waits(tag: &str, hooks: TaskTestHooks, armed: &BetweenReads) -> (Fx, TaskId) {
     let fx = Fx::new(tag, hooks).await;
     let (task, hold) = fx.away_between_turns().await;
     fx.svc
@@ -1399,7 +1447,7 @@ async fn starts_between_the_reads(
         .unwrap();
     let session = fx.store.sessions_of(&task).unwrap()[0].id.clone();
     *armed.lock().unwrap() = Some((fx.svc.clone(), fx.store.clone(), session, hold));
-    (fx, task, armed)
+    (fx, task)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1408,16 +1456,63 @@ async fn stop_reaches_a_turn_that_starts_between_the_reads() {
         starts_between_the_reads("agy-stop-race", TaskTestHooks::default()).await;
     fx.svc.stop_turn(&task).await.unwrap();
     assert!(armed.lock().unwrap().is_none(), "the hook ran");
-    fx.wait("the stopped turn's end", |fx| fx.sessions_idle(&task))
-        .await;
-    let evs = all_events(&fx.store);
-    let ended = evs
-        .iter()
-        .rfind(|e| e.payload["trigger"] == "turn_ended")
-        .unwrap();
-    assert_eq!(ended.payload["stop_reason"], "cancelled");
+    fx.wait_stopped(&task).await;
     assert_eq!(fx.prompts(&task).len(), 3);
-    assert_eq!(fx.state(&task), TaskState::Running);
+    fx.finish(&task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_reaches_a_turn_that_starts_after_the_lookup() {
+    let armed = BetweenReads::default();
+    let hooks = TaskTestHooks {
+        stop_turn_after_lookup: Some(starts_the_waiting_turn(&armed)),
+        ..TaskTestHooks::default()
+    };
+    let (fx, task) = long_prompt_waits("agy-stop-late", hooks, &armed).await;
+    fx.svc.stop_turn(&task).await.unwrap();
+    assert!(armed.lock().unwrap().is_none(), "the hook ran");
+    fx.wait_stopped(&task).await;
+    assert_eq!(fx.prompts(&task).len(), 3);
+    fx.finish(&task).await;
+}
+
+/// The user's turn starts right before the repair prompt is handed over: Stop ends the turn the
+/// user sees and withdraws the prompt behind it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_ends_the_running_turn_and_the_prompt_behind_it() {
+    let late: Arc<OnceLock<(TaskService, TaskId, SessionId)>> = Arc::default();
+    let hooks = TaskTestHooks {
+        ensure_ended: Some({
+            let late = late.clone();
+            Arc::new(move || {
+                let late = late.clone();
+                Box::pin(async move {
+                    let (svc, task, session) = late.get().unwrap();
+                    svc.prompt(task, "TICKS: 6000 100").await.unwrap();
+                    while svc.prompt_waiting(session) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+            })
+        }),
+        ..TaskTestHooks::default()
+    };
+    let fx = Fx::new("agy-stop-both", hooks).await;
+    fx.write_failing_check();
+    let (task, session) = fx.running_idle().await;
+    let _ = late.set((fx.svc.clone(), task.clone(), session.clone()));
+    fx.svc.implementation_done(&task, None).await.unwrap();
+    fx.wait("the user's turn", |fx| {
+        fx.prompts(&task) == ["orchestrator", "user"]
+            && count(&received(&fx.record), "session/prompt") == 2
+            && fx.svc.prompt_waiting(&session)
+    })
+    .await;
+    fx.svc.stop_turn(&task).await.unwrap();
+    assert!(!fx.svc.prompt_waiting(&session));
+    fx.wait_stopped(&task).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(fx.prompts(&task), ["orchestrator", "user"]);
     fx.finish(&task).await;
 }
 

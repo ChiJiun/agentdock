@@ -680,6 +680,35 @@ async fn symlink_failure_code_reaches_the_task() {
     assert_replays(&fx.store);
 }
 
+/// The sign-in is asked for only when AgentDock sets the permission mode: the same T10 code as in
+/// every other phase of a launch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auth_error_while_the_mode_is_set_fails_with_auth_required() {
+    let opts = Opts {
+        permission_mode: Some("code".into()),
+        ..Opts::default()
+    };
+    let fx = Fx::with("launch-mode-auth", opts).await;
+    fx.set_scenario("modes-auth-required");
+    let task = fx.create("SAY: ok").await;
+    fx.wait_task(&task, TaskState::Failed).await;
+    let evs = fx.task_events(&task);
+    let session = fx.sessions(&task)[0].id.clone();
+    let s03 = session_change(&evs, &session, "starting", "failed").expect("S03");
+    let t10 = task_change_to(&evs, "failed").unwrap();
+    for (what, error) in [
+        ("S03", &s03.payload["error"]),
+        ("T10", &t10.payload["failure"]),
+    ] {
+        assert_eq!(error["code"], "auth_required", "{what}");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("Authentication required"), "{message}");
+        assert!(!message.contains("ghp_0"), "{message}");
+    }
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn retry_restarts_from_running() {
     let fx = Fx::new("retry").await;

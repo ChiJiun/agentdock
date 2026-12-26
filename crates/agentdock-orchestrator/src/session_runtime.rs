@@ -40,7 +40,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -719,12 +719,19 @@ impl Shared {
     }
 }
 
-/// The prompts whose turn has not started; the flag withdraws one.
 #[derive(Default)]
-struct WaitingPrompts(std::sync::Mutex<Vec<Arc<AtomicBool>>>);
+struct WaitState {
+    withdrawn: AtomicBool,
+    /// Set once the S05 is committed, before the prompt stops waiting.
+    turn: OnceLock<TurnId>,
+}
+
+/// The prompts whose turn has not started.
+#[derive(Default)]
+struct WaitingPrompts(std::sync::Mutex<Vec<Arc<WaitState>>>);
 
 impl WaitingPrompts {
-    fn list(&self) -> std::sync::MutexGuard<'_, Vec<Arc<AtomicBool>>> {
+    fn list(&self) -> std::sync::MutexGuard<'_, Vec<Arc<WaitState>>> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -737,12 +744,12 @@ impl WaitingPrompts {
 /// still start a turn.
 pub(crate) struct WaitingPrompt {
     all: Arc<WaitingPrompts>,
-    withdrawn: Arc<AtomicBool>,
+    state: Arc<WaitState>,
 }
 
 impl WaitingPrompt {
     fn withdrawn(&self) -> bool {
-        self.withdrawn.load(Ordering::SeqCst)
+        self.state.withdrawn.load(Ordering::SeqCst)
     }
 }
 
@@ -750,7 +757,7 @@ impl Drop for WaitingPrompt {
     fn drop(&mut self) {
         self.all
             .list()
-            .retain(|flag| !Arc::ptr_eq(flag, &self.withdrawn));
+            .retain(|state| !Arc::ptr_eq(state, &self.state));
     }
 }
 
@@ -1563,6 +1570,7 @@ impl EventLoop {
             reply,
             ..
         } = job;
+        let _ = waiting.state.turn.set(turn.clone());
         self.set_turn(Some(turn));
         drop(waiting);
         self.cancel_sent = false;
@@ -2132,8 +2140,8 @@ impl SessionRuntime {
     /// `session.config_reported{session_ready}` + S02 `starting → idle` in one transaction. Any
     /// failure after S01 writes S03 `starting → failed (launch_failed)` with outcome `failed`
     /// (row A5; a requested mode the agent does not offer: `permission_mode_unavailable`, refused
-    /// by the agent: `permission_mode_rejected`). When
-    /// `abort` turns true during the launch (row H7) the process is stopped and S03 is written
+    /// by the agent: `permission_mode_rejected`, or `auth_required` when it asks for a sign-in).
+    /// When `abort` turns true during the launch (row H7) the process is stopped and S03 is written
     /// with outcome `cancelled`; before S01 nothing is written. Returns `Err(Aborted)` then.
     ///
     /// Cancel-safe: the launch runs in its own task, so dropping this future never leaves the
@@ -2392,7 +2400,12 @@ impl SessionRuntime {
                     return Err(OrchestratorError::Aborted);
                 }
                 Some(Err(e)) => {
-                    let f = agent_failure("permission_mode_rejected", &e);
+                    let code = if e.is_auth_required() {
+                        "auth_required"
+                    } else {
+                        "permission_mode_rejected"
+                    };
+                    let f = agent_failure(code, &e);
                     let message = f.0.message.clone().unwrap_or_default();
                     give_up(SessionOutcome::Failed, Some(f)).await?;
                     return Err(OrchestratorError::LaunchFailed(message));
@@ -2554,9 +2567,9 @@ impl SessionRuntime {
     /// ([`prompt_announced`](Self::prompt_announced)).
     pub(crate) fn announce_prompt(&self) -> WaitingPrompt {
         let all = Arc::clone(&self.shared.waiting);
-        let withdrawn = Arc::new(AtomicBool::new(false));
-        all.list().push(Arc::clone(&withdrawn));
-        WaitingPrompt { all, withdrawn }
+        let state = Arc::<WaitState>::default();
+        all.list().push(Arc::clone(&state));
+        WaitingPrompt { all, state }
     }
 
     /// Whether a prompt was handed over whose turn has not started, for example because the
@@ -2568,11 +2581,12 @@ impl SessionRuntime {
     }
 
     /// Withdraws the prompts that wait now (`Err(Withdrawn)`, never written or sent): none of them
-    /// waits any more when this returns. A turn that one of them started meanwhile is cancelled.
-    pub async fn withdraw_waiting(&self) -> Result<(), OrchestratorError> {
+    /// waits any more when this returns. A turn that one of them started meanwhile is cancelled,
+    /// any other turn runs on. False when no prompt waited.
+    pub async fn withdraw_waiting(&self) -> Result<bool, OrchestratorError> {
         let withdrawn = self.shared.waiting.list().clone();
-        for flag in &withdrawn {
-            flag.store(true, Ordering::SeqCst);
+        for prompt in &withdrawn {
+            prompt.withdrawn.store(true, Ordering::SeqCst);
         }
         let (reply, answer) = oneshot::channel();
         if self.cmds.send(LoopCmd::Withdraw { reply }).is_ok() {
@@ -2583,8 +2597,11 @@ impl SessionRuntime {
         self.shared
             .waiting
             .list()
-            .retain(|flag| !withdrawn.iter().any(|w| Arc::ptr_eq(w, flag)));
-        self.cancel().await
+            .retain(|prompt| !withdrawn.iter().any(|w| Arc::ptr_eq(w, prompt)));
+        if let Some(turn) = withdrawn.iter().find_map(|w| w.turn.get()) {
+            self.cancel_turn(Some(turn.clone())).await?;
+        }
+        Ok(!withdrawn.is_empty())
     }
 
     /// [`prompt`](Self::prompt) for a prompt that is already announced.
@@ -2673,7 +2690,10 @@ impl SessionRuntime {
     pub async fn cancel(&self) -> Result<(), OrchestratorError> {
         // The turn running now; `None` if the event loop has not started it yet (its S05 may
         // already be committed): then whatever turn runs when the loop gets the command.
-        let target = self.shared.current_turn();
+        self.cancel_turn(self.shared.current_turn()).await
+    }
+
+    async fn cancel_turn(&self, target: Option<TurnId>) -> Result<(), OrchestratorError> {
         if !self.shared.before_cancel(target.as_ref()).await? {
             return Ok(());
         }
