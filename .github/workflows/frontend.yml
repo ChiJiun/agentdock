@@ -2,7 +2,8 @@ name: Frontend
 
 # `check` is the required check of the "Protect main" ruleset. The `changes` job decides whether
 # a pull request needs it (scripts/ci-changes.mjs); a skipped `check` counts as passing, and if
-# `changes` fails, `check` runs.
+# `changes` fails, `check` runs. `packets` (not required) lints docs/tasks when a pull request
+# changes it (CONVENTIONS §0 rule 11).
 on:
   pull_request:
   push:
@@ -22,6 +23,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       frontend: ${{ steps.classify.outputs.frontend }}
+      packets: ${{ steps.classify.outputs.packets }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -39,7 +41,7 @@ jobs:
             : > "$RUNNER_TEMP/changed.txt"
           fi
           node scripts/ci-changes.mjs < "$RUNNER_TEMP/changed.txt"
-          for k in frontend rust deny; do grep -Eq "^$k=(true|false)$" "$GITHUB_OUTPUT"; done
+          for k in frontend rust deny packets; do grep -Eq "^$k=(true|false)$" "$GITHUB_OUTPUT"; done
 
   check:
     needs: changes
@@ -56,3 +58,20 @@ jobs:
       - run: npm run typecheck
       - run: npm test -- --reporter=dot
       - run: npm run build
+
+  packets:
+    name: lint-packets
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.packets != 'false') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # fetch-depth 0 also creates refs/remotes/origin/main, the base lint_packets.py compares with.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - run: git rev-parse --verify origin/main
+      - run: python -B -I docs/tasks/lint_packets.py --base origin/main
