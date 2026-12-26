@@ -187,7 +187,8 @@ export interface ApprovalCardProps {
  * arrives as a marker segment and is drawn by {@link Marker}; text is never parsed into one
  * (#176 round 2 review). Warnings: the card cannot show everything, part of the command or a
  * location redacted, invisible, right-to-left or look-alike characters in the command, the title or
- * a location, text that looks like a marker (shown or original), no command at all. A card that cannot show everything is only denied (#149 round 3
+ * a location, text that looks like a marker (shown or original), no command at all, and what the agent
+ * reported earlier about a file change whose request shows nothing (#253: its claim, never verified). A card that cannot show everything is only denied (#149 round 3
  * review; the backend refuses otherwise). A card that hid anything is approved only after "Show
  * original" fetched the unredacted input (#149 round 2 review; the backend refuses otherwise): it
  * lives in this component's state only and is gone when the card closes. Deny never waits for a
@@ -269,10 +270,12 @@ export function ApprovalCard({ approval, onResolve, onReveal, resolved }: Approv
   const command = approval.command === undefined ? undefined : shownParts(approval.command, t => visibleCommand(t));
   const locations = approval.locations.map(l => shownParts(l, t => singleLine(t)));
   const originalCommand = original?.command === undefined ? undefined : visibleCommand(original.command);
+  const reported = approval.reported_changes.map(c => ({ ...c, ...shownParts(c.path, t => singleLine(t)) }));
   const originalLocations = (original?.locations ?? []).map(l => singleLine(l));
+  const originalReported = (original?.reported ?? []).map(l => singleLine(l));
   // What the segments say is read with what the backend says: either one means the card hid or cut something
   // (#176 round 3 review). A rule this build does not know hides.
-  const allSegments = [...(approval.command ?? []), ...approval.locations.flat()];
+  const allSegments = [...(approval.command ?? []), ...approval.locations.flat(), ...approval.reported_changes.flatMap(c => c.path)];
   const hidBySegments = allSegments.some(segmentHides);
   const flagHides = approval.command_redacted || approval.locations_redacted;
   const hidesSomething = flagHides || hidBySegments;
@@ -285,15 +288,18 @@ export function ApprovalCard({ approval, onResolve, onReveal, resolved }: Approv
   const incomplete = approval.incomplete || approval.command_truncated || allSegments.some(segmentCuts);
   const markerLookalike = approval.marker_lookalike ||
     allSegments.some(s => s.kind === 'text' && looksLikeChipLabel(s.text));
-  const hiddenChars = [title, command, originalCommand, ...locations, ...originalLocations]
+  const hiddenChars = [title, command, originalCommand, ...locations, ...originalLocations, ...reported, ...originalReported]
     .some(v => v?.hidden === true);
   const literalMarker = original !== undefined &&
-    [original.command ?? '', ...original.locations].some(looksLikeMarker);
+    [original.command ?? '', ...original.locations, ...original.reported].some(looksLikeMarker);
   const warn = (name: string) => `approval-${name}-${approval.approval_id}`;
   // [class suffix, text, shown]; each is also named by the Approve button (aria-describedby).
   const warnings = ([
     ['incomplete', 'approval.incomplete', incomplete],
     ['no-command', host ? 'approval.noTarget' : 'approval.noCommand', command === undefined],
+    ['changes-unseen', 'approval.changesUnseen', approval.changes_unseen],
+    ['reported-unlisted', 'approval.reported.unlistedWarning', reported.some(c => !c.listed)],
+    ['reported-more', 'approval.reported.more', approval.reported_more],
     ['redacted', original === undefined ? 'approval.commandRedacted' : 'approval.revealedNotice', hidesSomething && !reservedOnly],
     ['reserved', original === undefined ? 'approval.commandReserved' : 'approval.revealedNotice', reservedOnly],
     ['hidden-chars', 'approval.commandHiddenChars', hiddenChars],
@@ -322,6 +328,14 @@ export function ApprovalCard({ approval, onResolve, onReveal, resolved }: Approv
       <small>{tr('approval.locations')}</small>
       <ul>{locations.map((location, i) => <li key={i}><code style={ISOLATED}><Parts parts={location.parts}/></code></li>)}</ul>
     </div>}
+    {reported.length > 0 && <div className="approval-locations approval-reported">
+      <small>{tr('approval.reported')}</small>
+      <ul>{reported.map((c, i) => <li key={i}>
+        <span>{tr(`approval.reported.${c.effect}`)}</span>{' '}
+        <code style={ISOLATED}><Parts parts={c.parts}/></code>
+        {!c.listed && <>{' '}<strong>{tr('approval.reported.unlisted')}</strong></>}
+      </li>)}</ul>
+    </div>}
     {needsReveal && <p className="approval-reveal-row">
       <button type="button" className="approval-reveal" disabled={revealing || submitting || onReveal === undefined}
         aria-describedby={warn(reservedOnly ? 'reserved' : 'redacted')} onClick={() => { void reveal(); }}>
@@ -333,6 +347,10 @@ export function ApprovalCard({ approval, onResolve, onReveal, resolved }: Approv
       <small id={revealedLabel}>{tr('approval.revealed')}</small>
       {originalCommand !== undefined && <pre className="approval-command approval-original-command" style={ISOLATED}>{originalCommand.text}</pre>}
       {originalLocations.length > 0 && <ul>{originalLocations.map((location, i) => <li key={`${i}-${location.text}`}><code style={ISOLATED}>{location.text}</code></li>)}</ul>}
+      {originalReported.length > 0 && <>
+        <small>{tr('approval.reported')}</small>
+        <ul className="approval-original-reported">{originalReported.map((path, i) => <li key={`${i}-${path.text}`}><code style={ISOLATED}>{path.text}</code></li>)}</ul>
+      </>}
     </div>}
     <p className="approval-meta">
       <span>{tr('approval.scopeOnce')}</span>

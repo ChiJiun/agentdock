@@ -18,7 +18,7 @@ import { catalogs } from '../i18n/messages';
 import {
   APPROVALS_POLL_MS, DECISIONS, MARKER_CJK, MARKER_CONFUSABLES, POLICY_HINTS, REPORTED_EFFECTS, RESOLVE_ERRORS, isApprovalReveal, isApprovalView,
   DEPTH_RULE, KNOWN_RULES, isSegment, looksLikeChipLabel, looksLikeMarker,
-  type ApprovalView, type Decision, type ResolveError, type Segment,
+  type ApprovalView, type Decision, type ReportedEffect, type ResolveError, type Segment,
 } from '../ipc/approvals';
 import { APPROVAL_STATES, POLICY_CLASSES, type ApprovalState } from '../ipc/contract';
 
@@ -37,14 +37,14 @@ type ViewOverrides = Omit<Partial<ApprovalView>, 'command' | 'locations'> & {
 };
 const asText = (v: string | Segment[]): Segment[] => typeof v === 'string' ? [{ kind: 'text', text: v }] : v;
 
-/** The shared Rust fixture, checked by the type guard; tests override fields from contract arrays. */
+/** The shared Rust fixture, checked by the type guard; tests override fields from contract arrays. Without a report: only a request that shows nothing carries one. */
 function view(overrides: ViewOverrides = {}): ApprovalView {
   const base: unknown = structuredClone(viewFixture);
   if (!isApprovalView(base)) throw new Error('approval_view.json does not match ApprovalView');
   const { command, locations, ...rest } = overrides;
   // The fixture's expires_at is fixed in the past; a live card needs a future one.
   return {
-    ...base, expires_at: future(), ...rest,
+    ...base, reported_changes: [], expires_at: future(), ...rest,
     ...('command' in overrides ? { command: command === undefined ? undefined : asText(command) } : {}),
     ...(locations === undefined ? {} : { locations: locations.map(asText) }),
   };
@@ -394,6 +394,115 @@ describe('ApprovalCard', () => {
     expect(sessionStorage.length).toBe(0);
     act(() => root?.unmount());
     expect(document.body.textContent).not.toContain('s3cr3t');
+  });
+
+  /** A Codex file change (#253): no command, one location, and what the agent reported before it asked. */
+  const codex = (changes: [string | Segment[], ReportedEffect, boolean][], over: ViewOverrides = {}) => view({
+    classified_kind: 'workspace_edit', title: 'Edit files', command: undefined, locations: ['src/old.ts'],
+    reported_changes: changes.map(([path, effect, listed]) => ({ path: asText(path), effect, listed })), ...over,
+  });
+
+  it('reported_changes_name_every_effect_in_both_languages', () => {
+    for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
+      const page = mount(<ApprovalCard approval={codex(REPORTED_EFFECTS.map((e, i) => [`f${i}.ts`, e, true]))} onResolve={vi.fn()}/>, locale);
+      expect(page.querySelector('.approval-reported small')?.textContent, locale).toBe(catalog['approval.reported']);
+      const rows = [...page.querySelectorAll('.approval-reported li')].map(li => li.textContent);
+      expect(rows, locale).toEqual(REPORTED_EFFECTS.map((e, i) => `${catalog[`approval.reported.${e}`]} f${i}.ts`));
+      // The agent still sent no input, and a listed path is not warned about.
+      expect(page.querySelector('.approval-no-command'), locale).not.toBeNull();
+      expect(page.querySelector('.approval-reported-unlisted'), locale).toBeNull();
+      expect(button(page, catalog['approval.approve']).disabled, locale).toBe(false);
+      act(() => root?.unmount());
+      container?.remove();
+    }
+    expect(new Set(REPORTED_EFFECTS.map(e => en[`approval.reported.${e}`])).size).toBe(REPORTED_EFFECTS.length);
+    const plain = mount(<ApprovalCard approval={view()} onResolve={vi.fn()}/>);
+    expect(plain.querySelector('.approval-reported')).toBeNull();
+  });
+
+  it('a_reported_path_the_request_does_not_list_is_marked_and_warned', () => {
+    for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
+      const page = mount(<ApprovalCard approval={codex([['src/new.ts', 'edited', false], ['src/old.ts', 'not_reported', true]])} onResolve={vi.fn()}/>, locale);
+      const rows = [...page.querySelectorAll('.approval-reported li')];
+      expect(rows.map(li => li.querySelector('code')?.textContent), locale).toEqual(['src/new.ts', 'src/old.ts']);
+      expect(rows.map(li => li.querySelector('strong')?.textContent), locale).toEqual([catalog['approval.reported.unlisted'], undefined]);
+      const warning = page.querySelector('.approval-reported-unlisted');
+      expect(warning?.textContent, locale).toBe(catalog['approval.reported.unlistedWarning']);
+      expect(button(page, catalog['approval.approve']).getAttribute('aria-describedby')?.split(' '), locale).toContain(warning?.id);
+      act(() => root?.unmount());
+      container?.remove();
+    }
+  });
+
+  it('an_unseen_change_and_a_cut_report_warn_but_never_block', () => {
+    for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
+      const page = mount(<ApprovalCard approval={codex([], { changes_unseen: true, reported_more: true })} onResolve={vi.fn()}/>, locale);
+      const named = button(page, catalog['approval.approve']).getAttribute('aria-describedby')?.split(' ') ?? [];
+      for (const [name, key] of [['changes-unseen', 'approval.changesUnseen'], ['reported-more', 'approval.reported.more']] as const) {
+        const warning = page.querySelector(`.approval-${name}`);
+        expect(warning?.textContent, `${locale} ${name}`).toBe(catalog[key]);
+        expect(named, `${locale} ${name}`).toContain(warning?.id);
+      }
+      expect(page.querySelector('.approval-reported')).toBeNull();
+      expect(button(page, catalog['approval.approve']).disabled, locale).toBe(false);
+      expect(button(page, catalog['approval.deny']).disabled, locale).toBe(false);
+      act(() => root?.unmount());
+      container?.remove();
+    }
+    const plain = mount(<ApprovalCard approval={codex([['a.ts', 'edited', true]])} onResolve={vi.fn()}/>);
+    expect(plain.querySelector('.approval-changes-unseen')).toBeNull();
+    expect(plain.querySelector('.approval-reported-more')).toBeNull();
+  });
+
+  it('a_reported_path_is_only_text', () => {
+    const rtl = String.fromCodePoint(0x202e);
+    const page = mount(<ApprovalCard approval={codex([[`<img src=x>\n${rtl}ts.a`, 'edited', true]])} onResolve={vi.fn()}/>);
+    const code = page.querySelector<HTMLElement>('.approval-reported code');
+    expect(code?.textContent).toBe('<img src=x>⏎⟨U+202E⟩ts.a');
+    expect(page.querySelector('img')).toBeNull();
+    expect(code?.style.direction).toBe('ltr');
+    expect(page.querySelector('.approval-hidden-chars')).not.toBeNull();
+    act(() => root?.unmount());
+    container?.remove();
+    const forged = mount(<ApprovalCard approval={codex([['hidden: api_key', 'edited', true]])} onResolve={vi.fn()}/>);
+    expect(forged.querySelector('.approval-marker-lookalike')).not.toBeNull();
+  });
+
+  it('a_hidden_reported_path_needs_a_reveal', async () => {
+    // The segments alone say so, like every other box of the card.
+    const path: Segment[] = [{ kind: 'text', text: 'src/' }, { kind: 'redacted', rule: 'known_secret' }];
+    const page = mount(<ApprovalCard approval={codex([[path, 'edited', false], ['src/old.ts', 'not_reported', true]])} onResolve={vi.fn()}
+      onReveal={async () => ({ ok: true, value: { locations: ['src/old.ts'], reported: ['src/[REDACTED:x]', 'src/old.ts'] } })}/>);
+    expect(button(page, en['approval.approve']).disabled).toBe(true);
+    expect(button(page, en['approval.deny']).disabled).toBe(false);
+    expect(page.querySelector('.approval-redacted')).not.toBeNull();
+    expect(page.querySelector('.approval-copy-note')).not.toBeNull();
+    expect(page.querySelector('.approval-literal-marker')).toBeNull();
+    await act(async () => { button(page, en['approval.reveal']).click(); });
+    await flush();
+    expect([...page.querySelectorAll('.approval-original-reported code')].map(c => c.textContent)).toEqual(['src/[REDACTED:x]', 'src/old.ts']);
+    expect(page.querySelector('.approval-literal-marker')).not.toBeNull();
+    expect(button(page, en['approval.approve']).disabled).toBe(false);
+  });
+
+  it('an_invisible_character_only_in_the_original_reported_path_warns', async () => {
+    const page = mount(<ApprovalCard approval={codex([['a.ts', 'edited', true]], { locations_redacted: true })} onResolve={vi.fn()}
+      onReveal={async () => ({ ok: true, value: { locations: ['src/old.ts'], reported: [`a${String.fromCodePoint(0x200b)}.ts`] } })}/>);
+    expect(page.querySelector('.approval-hidden-chars')).toBeNull();
+    await act(async () => { button(page, en['approval.reveal']).click(); });
+    await flush();
+    expect(page.querySelector('.approval-hidden-chars')).not.toBeNull();
+    expect(page.querySelector('.approval-original-reported code')?.textContent).toBe('a⟨U+200B⟩.ts');
+  });
+
+  it('copying_a_hidden_reported_path_writes_the_placeholder', () => {
+    const path: Segment[] = [{ kind: 'text', text: 'src/' }, { kind: 'redacted', rule: 'known_secret' }];
+    const page = mount(<ApprovalCard approval={codex([[path, 'edited', true]])} onResolve={vi.fn()}/>);
+    const code = page.querySelector('.approval-reported code');
+    if (code === null) throw new Error('no reported path');
+    const range = document.createRange();
+    range.selectNodeContents(code);
+    expect(copyRange(range, code)).toEqual({ prevented: true, written: [['text/plain', 'src/[hidden: known_secret]']] });
   });
 
   it('a_failed_reveal_says_why_and_approve_stays_off', async () => {
