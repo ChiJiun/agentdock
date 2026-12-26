@@ -140,10 +140,12 @@
 //!   refused with the key named). `core.worktree` is allowed only when it resolves to the
 //!   repository's own work tree (git writes it into `.git/modules/<name>/config` for every
 //!   submodule); `GIT_WORK_TREE` is set explicitly, so git does not follow it anyway.
-//! * **Nested repositories and submodules**: a populated gitlink (index mode 160000, found with
-//!   `git ls-files --stage` from the work tree root, recursively, at most 32 in total and depth 4,
-//!   otherwise [`GitError::SubmoduleLimit`]; a gitlink path that is absolute, has `..`, a drive or
-//!   is UNC is refused) has its own config, which `git status` consults (clean filters run there).
+//! * **Nested repositories and submodules**: a populated gitlink (an index entry whose mode has the
+//!   type bits 160000, whatever its other bits are: git masks them, and the agent can write the
+//!   index; found with `git ls-files --stage` from the work tree root, recursively, at most 32 in
+//!   total and depth 4, otherwise [`GitError::SubmoduleLimit`]; a listing that fails or cannot be
+//!   parsed refuses the call; a gitlink path that is absolute, has `..`, a drive or is UNC is
+//!   refused) has its own config, which `git status` consults (clean filters run there).
 //!   The preflight applies the same allowlist to each of them and reports a hit with the
 //!   submodule path. It also checks **every** directory below `<common>/modules` (populated or not,
 //!   nested ones included, at most 32); there `core.worktree` may name any directory below the work
@@ -330,6 +332,10 @@ pub fn safe_config(empty_hooks_dir: &Path) -> Vec<String> {
         "credential.interactive=never".to_string(),
         // `log` would run `gpg.program` on a forged `gpgsig` header.
         "log.showSignature=false".to_string(),
+        // `diff` as the user's global config asks for (inline submodule diffs) starts a git inside
+        // the submodule, also for a gitlink only the compared commit has: the preflight checks
+        // the gitlinks of the index, so that one's config is unchecked.
+        "diff.submodule=short".to_string(),
         // `commit` / `fetch` would start `gc --auto` / `maintenance run --auto` (and their hooks).
         "gc.auto=0".to_string(),
         "maintenance.auto=false".to_string(),
@@ -1963,8 +1969,8 @@ impl Git {
     }
 
     /// Resolves the repository layout in Rust (no git), lists the repository-level config of the
-    /// repository and of every populated submodule / nested repository (index entries of mode
-    /// 160000, recursively) and refuses when one holds a key that is not allowed. Every git run
+    /// repository and of every populated submodule / nested repository (gitlinks of the index,
+    /// recursively) and refuses when one holds a key that is not allowed. Every git run
     /// here gets the explicit `GIT_DIR` / `GIT_WORK_TREE` of the directory it is about. `budget`
     /// is the time for the whole preflight.
     async fn preflight(&self, cwd: &Path, budget: Duration) -> Result<Prepared, GitError> {
@@ -2019,7 +2025,7 @@ impl Git {
             checked_gitdirs.push(l.gitdir.clone());
             // From the work tree root, so the index paths are root-relative (`..` never appears).
             let (populated, unpopulated) = self
-                .populated_gitlinks(&l.worktree, Some(l), deadline, budget, depth)
+                .populated_gitlinks(&l.worktree, l, deadline, budget)
                 .await?;
             // A gitlink directory that is empty now may get a repository while git runs.
             for rel in unpopulated {
@@ -2190,15 +2196,15 @@ impl Git {
     }
 
     /// Paths (relative to `dir`) of the gitlinks in the index: those whose directory holds a
-    /// repository, and those that are still empty. Outside a repository (`depth == 0`,
-    /// `ls-files` fails) there are none.
+    /// repository, and those that are still empty. A listing that fails refuses the call: git can
+    /// run a submodule's filter with an index `ls-files` cannot list (a sparse directory entry
+    /// that names a malformed tree).
     async fn populated_gitlinks(
         &self,
         dir: &Path,
-        layout: Option<&Layout>,
+        layout: &Layout,
         deadline: Instant,
         budget: Duration,
-        depth: usize,
     ) -> Result<(Vec<String>, Vec<String>), GitError> {
         // `:/` = the whole repository; paths are printed relative to `dir`.
         let captured = self
@@ -2208,13 +2214,10 @@ impl Git {
                 deadline,
                 budget,
                 StdoutMode::Gitlinks,
-                layout,
+                Some(layout),
             )
             .await?;
         if captured.status != 0 {
-            if depth == 0 {
-                return Ok((Vec::new(), Vec::new()));
-            }
             return Err(GitError::Failed {
                 status: captured.status,
                 stderr: sanitize_stderr(&self.redactor, &captured.stderr),
@@ -2223,7 +2226,7 @@ impl Git {
         let mut populated = Vec::new();
         let mut unpopulated = Vec::new();
         for entry in captured.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
-            // `160000 <sha> <stage>\t<path>`
+            // `<mode> <sha> <stage>\t<path>`
             let Some(tab) = entry.iter().position(|b| *b == b'\t') else {
                 return Err(GitError::SubmoduleLimit);
             };
@@ -2332,8 +2335,8 @@ fn gitlink_path_ok(path: &str) -> bool {
 enum StdoutMode {
     /// All of it, up to the cap.
     Keep,
-    /// `ls-files --stage -z` entries of mode 160000 only (the index can be much larger than the
-    /// cap; gitlinks are few).
+    /// The gitlinks of `ls-files --stage -z` only (the index can be much larger than the cap;
+    /// gitlinks are few).
     Gitlinks,
     /// The first `cap + 1` bytes; the rest is read and dropped (so git is never blocked on a
     /// full pipe). `cap + 1` lets [`Git::run_truncated`] tell "exactly `cap`" from "more".
@@ -2988,8 +2991,17 @@ async fn spawn_capped(
     })
 }
 
-/// Reads `ls-files --stage -z` output and keeps only the NUL-terminated entries of mode 160000
-/// (at most `max` bytes kept; a single entry longer than 64 KiB is an error).
+/// Whether an entry of `ls-files --stage -z` is a gitlink, by the type bits of its mode as git
+/// itself decides (`S_ISGITLINK`): the index holds 32 bits of mode the agent can write, git acts
+/// on `160644` as on `160000`, and `ls-files` prints them as they are. `None`: no octal mode.
+fn is_gitlink_entry(entry: &[u8]) -> Option<bool> {
+    let mode = entry.split(|b| *b == b' ').next()?;
+    let mode = u32::from_str_radix(std::str::from_utf8(mode).ok()?, 8).ok()?;
+    Some(mode & 0o170000 == 0o160000)
+}
+
+/// Reads `ls-files --stage -z` output and keeps only the gitlinks (at most `max` bytes kept; a
+/// single entry longer than 64 KiB, or one that cannot be parsed, is an error).
 async fn read_gitlinks<R: AsyncRead + Unpin>(
     mut reader: R,
     max: usize,
@@ -3004,12 +3016,16 @@ async fn read_gitlinks<R: AsyncRead + Unpin>(
             .await
             .map_err(|e| GitError::Io(e.kind()))?;
         if n == 0 {
-            return Ok(kept);
+            return if carry.is_empty() {
+                Ok(kept)
+            } else {
+                Err(GitError::UnsafeRepoLayout("index entry"))
+            };
         }
         carry.extend_from_slice(chunk.get(..n).unwrap_or_default());
         while let Some(pos) = carry.iter().position(|b| *b == 0) {
             let entry: Vec<u8> = carry.drain(..=pos).collect();
-            if entry.starts_with(b"160000 ") {
+            if is_gitlink_entry(&entry).ok_or(GitError::UnsafeRepoLayout("index entry"))? {
                 if kept.len() + entry.len() > max {
                     return Err(GitError::OutputTooLarge);
                 }
@@ -3115,6 +3131,7 @@ mod tests {
             "core.hooksPath=/x/hooks",
             "protocol.ext.allow=never",
             "log.showSignature=false",
+            "diff.submodule=short",
             "core.commitGraph=false",
             "pack.useBitmaps=false",
             "push.useBitmaps=false",
@@ -3414,7 +3431,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gitlink_reader_keeps_only_mode_160000() {
+    async fn gitlink_reader_keeps_only_gitlinks_whatever_their_other_mode_bits() {
         let mut input = Vec::new();
         for i in 0..5000 {
             input.extend_from_slice(format!("100644 {i:040} 0\tdir/file{i}.txt\0").as_bytes());
@@ -3435,6 +3452,38 @@ mod tests {
             read_gitlinks(&many[..], 512).await,
             Err(GitError::OutputTooLarge)
         ));
+        let entry = |mode: &str| format!("{mode} {:040} 0\tsub\0", 1).into_bytes();
+        for gitlink in ["160000", "160644", "160777", "167777", "37777760000"] {
+            let e = entry(gitlink);
+            assert_eq!(read_gitlinks(&e[..], 4096).await.unwrap(), e, "{gitlink}");
+        }
+        for other in [
+            "100644", "100755", "120000", "120644", "040000", "000000", "060000",
+        ] {
+            let e = entry(other);
+            assert!(
+                read_gitlinks(&e[..], 4096).await.unwrap().is_empty(),
+                "{other}"
+            );
+        }
+        // An entry that cannot be parsed is an error, never "not a gitlink".
+        for bad in [
+            entry(""),
+            entry("16000x"),
+            entry("160008"),
+            entry("-160000"),
+            entry("777777777777"),
+            b"160000\0".to_vec(),
+            b"\0".to_vec(),
+            b"100644 0 0\ta\x00160000 0 0\tsub".to_vec(),
+        ] {
+            let r = read_gitlinks(&bad[..], 4096).await;
+            let shown = bad.escape_ascii();
+            assert!(
+                matches!(r, Err(GitError::UnsafeRepoLayout("index entry"))),
+                "{shown}: {r:?}"
+            );
+        }
     }
 
     #[test]

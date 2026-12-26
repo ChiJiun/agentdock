@@ -13,7 +13,7 @@ use agentdock_integrations::git::diff::{
     MAX_DIFF_BYTES,
 };
 use agentdock_integrations::git::status::{status_counts, UpstreamState, IGNORED_CAP};
-use agentdock_integrations::git::Git;
+use agentdock_integrations::git::{Git, TIMEOUT_DEFAULT};
 use agentdock_policy::path_scope::{PathIntent, ScopeDecision, ScopedPath, WorkspaceScope};
 
 const MARKER_BIN: &str = env!("CARGO_BIN_EXE_agentdock-test-marker");
@@ -31,7 +31,12 @@ const IDENT: &[&str] = &[
 
 static GIT_HOME: OnceLock<PathBuf> = OnceLock::new();
 /// Tests with global git settings of their own ([`fixture_with_config`]).
-const OWN_CONFIG: [&str; 3] = ["quote-path", "external-diff", "diff-prefix"];
+const OWN_CONFIG: [&str; 4] = [
+    "quote-path",
+    "external-diff",
+    "diff-prefix",
+    "submodule-diff",
+];
 
 /// Points every variable git uses to find the user's configuration at a private directory, once
 /// per test process, before the first git runs.
@@ -904,6 +909,35 @@ async fn external_diff_and_textconv_not_run() {
             "control: plain git did not run the program"
         );
     }
+}
+
+/// The user's global `diff.submodule = diff` makes `git diff` start a git inside the submodule,
+/// which reads the submodule's own config. The gitlink is only in HEAD here, not in the index, so
+/// the wrapper's preflight does not look at that config.
+#[tokio::test]
+async fn inline_submodule_diff_config_starts_no_git_in_the_submodule() {
+    let (fx, config) = fixture_with_config("submodule-diff").await;
+    std::fs::write(&config, "[diff]\n\tsubmodule = diff\n").unwrap();
+    let marker = fx.base.join("submodule-diff.marker");
+    let sub = fx.repo.join("sub");
+    fx.write("sub/a.txt", "a\n");
+    ok(&sub, &["init", "-q", "-b", "main"]);
+    ok(&sub, &["add", "-A"]);
+    ok(&sub, &["commit", "-q", "-m", "x"]);
+    fx.commit_all("super");
+    let program = format!("\"{}\" \"{}\"", fwd(Path::new(MARKER_BIN)), fwd(&marker));
+    ok(&sub, &["config", "--local", "diff.external", &program]);
+    fx.git(&["rm", "-q", "--cached", "sub"]);
+
+    let args = ["diff", "--no-ext-diff", "--no-textconv", "HEAD"];
+    let out = fx.git.run_ok(&fx.wt(), &args, TIMEOUT_DEFAULT).await;
+    let d = String::from_utf8(out.unwrap().stdout).unwrap();
+    assert!(d.contains("-Subproject commit"), "{d}");
+    assert!(!marker.exists(), "the submodule's diff.external ran");
+
+    // Control: plain git, same global config and the same options.
+    run(&fx.repo, &args);
+    assert!(marker.exists(), "control: no program ran");
 }
 
 /// The section check reads the `diff --git a/.. b/..` line: the user's `diff.mnemonicPrefix` /
