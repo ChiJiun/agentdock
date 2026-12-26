@@ -44,7 +44,7 @@ use agentdock_store::{
 };
 use common::*;
 use serde_json::{json, Value};
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
 
 const LONG: Duration = Duration::from_secs(30);
@@ -536,6 +536,59 @@ impl PermissionHandler for Probe {
             return Box::pin(async {});
         }
         self.inner.on_session_closed(session_id, reason)
+    }
+}
+
+/// Forwards to the service and signals when a request was dealt with (recorded or refused).
+struct Dealt {
+    inner: Arc<ApprovalService>,
+    dealt: Arc<Notify>,
+}
+
+impl PermissionHandler for Dealt {
+    fn on_permission(&self, ctx: PermissionContext) -> BoxFut<'_> {
+        Box::pin(async move {
+            self.inner.on_permission(ctx).await;
+            self.dealt.notify_one();
+        })
+    }
+    fn on_turn_cancel(&self, session_id: SessionId) -> BoxFut<'_> {
+        self.inner.on_turn_cancel(session_id)
+    }
+    fn on_session_closed(&self, session_id: SessionId, reason: CloseReason) -> BoxFut<'_> {
+        self.inner.on_session_closed(session_id, reason)
+    }
+}
+
+/// The user approves after the runtime read `awaiting_permission` for a close and before the
+/// service looks at that close.
+struct ApprovedFirst {
+    inner: Arc<ApprovalService>,
+    task: TaskId,
+}
+
+impl PermissionHandler for ApprovedFirst {
+    fn on_permission(&self, ctx: PermissionContext) -> BoxFut<'_> {
+        self.inner.on_permission(ctx)
+    }
+    fn on_turn_cancel(&self, session_id: SessionId) -> BoxFut<'_> {
+        self.inner.on_turn_cancel(session_id)
+    }
+    fn on_session_closed(&self, session_id: SessionId, reason: CloseReason) -> BoxFut<'_> {
+        Box::pin(async move {
+            for p in self.inner.pending(&self.task).await.unwrap() {
+                self.inner
+                    .resolve_by_user(
+                        &self.task,
+                        &p.approval_id,
+                        UserDecision::Approve,
+                        &p.operation_fingerprint,
+                    )
+                    .await
+                    .unwrap();
+            }
+            self.inner.on_session_closed(session_id, reason).await;
+        })
     }
 }
 
@@ -2121,6 +2174,101 @@ async fn protocol_error_cancels_then_fails_session() {
     h.expiry.abort();
 }
 
+/// #83 item 4: the approval (S14) commits after the runtime read `awaiting_permission` for the
+/// close, so the service finds nothing to close and the runtime itself writes S12 / S13.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn approval_just_before_the_close_leaves_the_close_to_the_runtime() {
+    for (mode, to) in [("exit", "disconnected"), ("oversize", "failed")] {
+        let h = harness(&format!("approved first {mode}"), Rules::None);
+        let (gate, arg) = fault_gate(&h, mode);
+        let handler = Arc::new(ApprovedFirst {
+            inner: Arc::clone(&h.svc),
+            task: h.env.task.clone(),
+        });
+        let (sid, rt, turn) = start(
+            &h,
+            "permission-fault",
+            &["--arg", &arg],
+            "run the tests",
+            Some(handler),
+        )
+        .await;
+        let p = pending(&h).await;
+        release_fault(&gate);
+        wait_unexpected(&rt).await;
+        assert!(finished(turn).await.is_err());
+
+        let evs = h.env.events();
+        assert_eq!(the_resolution(&evs).payload["state"], "approved", "{mode}");
+        let s14 = session_move(&evs, &sid, "awaiting_permission", "active");
+        let closed = session_move(&evs, &sid, "active", to);
+        assert_eq!((s14.len(), closed.len()), (1, 1), "{mode}");
+        assert!(index_of(&evs, s14[0]) < index_of(&evs, closed[0]));
+        assert_eq!(closed[0].actor.kind, ActorKind::Adapter);
+        assert!(
+            session_move(&evs, &sid, "awaiting_permission", to).is_empty(),
+            "{mode}: neither S16 nor S23"
+        );
+        assert_eq!(
+            task_moves(&evs).last(),
+            Some(&mv(
+                "awaiting_approval",
+                "running",
+                "approval_resolved",
+                ActorKind::User
+            )),
+            "{mode}: no T20"
+        );
+        assert_eq!(approval_state(&h, &p.approval_id), ApprovalState::Approved);
+        assert_replays(&h.env.store);
+        h.expiry.abort();
+    }
+}
+
+/// #83 item 4, the other order: the close commits first, the user's approval is too late.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn approval_after_the_close_is_refused_and_writes_nothing() {
+    for (mode, state) in [
+        ("exit", ApprovalState::Invalidated),
+        ("oversize", ApprovalState::Cancelled),
+    ] {
+        let h = harness(&format!("approved late {mode}"), Rules::None);
+        let (gate, arg) = fault_gate(&h, mode);
+        let (_, rt, turn) = start(
+            &h,
+            "permission-fault",
+            &["--arg", &arg],
+            "run the tests",
+            None,
+        )
+        .await;
+        let p = pending(&h).await;
+        release_fault(&gate);
+        wait_unexpected(&rt).await;
+        assert!(finished(turn).await.is_err());
+
+        let before = h.env.events().len();
+        let late = h
+            .svc
+            .resolve_by_user(
+                &h.env.task,
+                &p.approval_id,
+                UserDecision::Approve,
+                &p.operation_fingerprint,
+            )
+            .await;
+        assert!(
+            matches!(late, Err(ApprovalError::NotPending)),
+            "{mode}: {late:?}"
+        );
+        assert_eq!(h.env.events().len(), before, "{mode}");
+        assert_eq!(approval_state(&h, &p.approval_id), state, "{mode}");
+        assert_eq!(task_state(&h), TaskState::Interrupted, "{mode}");
+        assert_replays(&h.env.store);
+        h.expiry.abort();
+    }
+}
+
 /// The agent exits while its permission request is still being prepared (the clock gate holds
 /// `on_permission` before it records anything). This is the window the 300 ms of
 /// `permission-fault` used to hit on a slow runner: the close is written as S12 (the session was
@@ -2475,6 +2623,50 @@ async fn task_cancel_while_permission_is_prepared_records_nothing() {
     assert_eq!(h.env.session_state(&sid), SessionState::Idle);
     assert_eq!(task_state(&h), TaskState::Running);
     close(&rt, SessionOutcome::Cancelled).await;
+    assert_replays(&h.env.store);
+}
+
+/// #83 item 2: the facade forwarded the request, `cancel()` runs before it is recorded. The agent
+/// ignores the cancel, so the session is still `active` and only the service can refuse.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn turn_cancel_while_permission_is_prepared_records_nothing() {
+    let h = harness("turn cancel race", Rules::None);
+    // Nothing else may read the clock while the gate is armed.
+    h.expiry.abort();
+    h.clock.arm_gate();
+    let mut cfg = h.env.config(mock_agent(), "scripted", &[]);
+    cfg.timeouts.cancel_ack = Duration::from_secs(1);
+    let sid = cfg.session_id.clone();
+    let dealt = Arc::new(Notify::new());
+    let handler = Arc::new(Dealt {
+        inner: Arc::clone(&h.svc),
+        dealt: Arc::clone(&dealt),
+    });
+    let rt = launch(&h, cfg, handler).await;
+    h.env.set_running();
+    let target = h.env.workdir.join("edit me.txt");
+    let turn = prompt(&rt, &edit_prompt(&target, Some("ignore")));
+    h.clock.wait_entered().await;
+    rt.cancel().await.unwrap();
+    assert_eq!(h.env.session_state(&sid), SessionState::Active);
+    h.clock.open_gate();
+    tokio::time::timeout(LONG, dealt.notified())
+        .await
+        .expect("the request was dealt with");
+
+    let evs = h.env.events();
+    assert!(
+        !evs.iter()
+            .any(|e| e.event_type.as_str().starts_with("approval.")),
+        "a request of a cancelled turn was recorded"
+    );
+    assert!(session_move(&evs, &sid, "active", "awaiting_permission").is_empty());
+    assert_eq!(h.env.session_state(&sid), SessionState::Active);
+    assert_eq!(task_state(&h), TaskState::Running);
+    close(&rt, SessionOutcome::Cancelled).await;
+    let _ = finished(turn).await;
+    assert_eq!(h.env.session_state(&sid), SessionState::Closed);
+    assert!(!target.exists());
     assert_replays(&h.env.store);
 }
 

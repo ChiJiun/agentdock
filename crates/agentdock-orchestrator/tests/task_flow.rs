@@ -1299,6 +1299,69 @@ async fn cancel_during_launch_writes_launch_failed_cancelled() {
     assert_replays(&fx.store);
 }
 
+/// #83 item 3: the user stops the task after the preparation looked at its abort flag and before
+/// S01. The launch itself looks again, so there is neither a session nor a process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopping_right_before_the_launch_creates_no_session() {
+    let (reached_tx, mut reached) = tokio::sync::mpsc::unbounded_channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = Mutex::new(released);
+    let ended = Count::default();
+    let fx = Fx::with(
+        "stop-before-s01",
+        Opts {
+            hooks: TaskTestHooks {
+                on_launch: Some(Arc::new(move |_: &SessionConfig| {
+                    reached_tx.send(()).unwrap();
+                    let released = released.lock().unwrap();
+                    tokio::task::block_in_place(|| released.recv_timeout(LONG)).unwrap();
+                })),
+                after_prepare: Some(ended.hook()),
+                ..TaskTestHooks::default()
+            },
+            ..Opts::default()
+        },
+    )
+    .await;
+    let launching = "the preparation reached the launch";
+    for (n, want) in [TaskState::Cancelled, TaskState::Interrupted]
+        .into_iter()
+        .enumerate()
+    {
+        let task = fx.create("SAY: hi").await;
+        tokio::time::timeout(LONG, reached.recv())
+            .await
+            .expect(launching);
+        assert_eq!(fx.state(&task), TaskState::Preparing);
+        if want == TaskState::Cancelled {
+            fx.svc().cancel(&task).await.unwrap();
+        } else {
+            fx.svc().pause(&task).await.unwrap();
+        }
+        assert_eq!(fx.state(&task), want);
+        let before = fx.task_events(&task).len();
+        release.send(()).unwrap();
+        ended.wait(n + 1).await;
+        let evs = fx.task_events(&task);
+        assert_eq!(evs.len(), before, "{:#?}", summary(&evs));
+        assert!(fx.sessions(&task).is_empty(), "{want:?}");
+        fx.no_process_left().await;
+
+        if want == TaskState::Interrupted {
+            fx.svc().resume(&task).await.unwrap();
+            tokio::time::timeout(LONG, reached.recv())
+                .await
+                .expect(launching);
+            release.send(()).unwrap();
+            fx.wait_task(&task, TaskState::Running).await;
+            assert_eq!(fx.sessions(&task).len(), 1);
+            fx.svc().cancel(&task).await.unwrap();
+        }
+    }
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn relaunch_after_aborted_launch_is_not_aborted() {
     let fx = Fx::new("relaunch").await;

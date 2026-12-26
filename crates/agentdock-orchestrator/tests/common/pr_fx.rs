@@ -118,8 +118,9 @@ pub struct PrFx {
     /// In `pr`, with no push and no pull request yet.
     pub task: TaskId,
     pub branch: String,
-    /// Not the service's own: it only writes the events of the operations below.
-    approvals: Arc<ApprovalService>,
+    /// Not the service's own: it only writes the events of the operations below. A test whose
+    /// `TaskService` must find them running puts [`Fx::approvals`] here.
+    pub approvals: Arc<ApprovalService>,
     gh_dir: PathBuf,
 }
 
