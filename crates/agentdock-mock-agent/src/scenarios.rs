@@ -136,7 +136,7 @@ pub fn dispatch(ctx: &Ctx, msg: &Value) {
                 ));
             }
             Scenario::EarlyUpdate => {
-                send(&wire::result(id, wire::new_session_result()));
+                send(&wire::result(id, new_session_result(ctx)));
                 // Right after the response: the client may not have stored the session id yet.
                 send(&wire::text_chunk("early update"));
             }
@@ -161,11 +161,11 @@ pub fn dispatch(ctx: &Ctx, msg: &Value) {
                 if cwd.is_none() || spawn_grandchild(false, cwd) == 0 {
                     send(&wire::error(id, -32603, "child did not start"));
                 } else {
-                    send(&wire::result(id, wire::new_session_result()));
+                    send(&wire::result(id, new_session_result(ctx)));
                 }
             }
             // `no-modes` answers exactly like `echo`: neither `modes` nor `configOptions`.
-            _ => send(&wire::result(id, wire::new_session_result())),
+            _ => send(&wire::result(id, new_session_result(ctx))),
         },
         "session/prompt" => run_prompt(ctx, id, &prompt_text(params)),
         "session/set_mode" if ctx.scenario == Scenario::Modes => set_mode(id, params),
@@ -182,6 +182,7 @@ pub fn dispatch(ctx: &Ctx, msg: &Value) {
                 failure_data(),
             ));
         }
+        "session/set_mode" if offered_modes(ctx).is_some() => answer_offered_mode(ctx, id, params),
         "session/set_config_option" if ctx.scenario == Scenario::ConfigOptions => {
             set_config_option(id, params);
         }
@@ -211,6 +212,12 @@ fn failure_data() -> Value {
 }
 
 fn run_prompt(ctx: &Ctx, id: &Value, text: &str) {
+    if let Some(modes) = offered_modes(ctx) {
+        let back = modes.report(&modes.start);
+        drift(ctx, modes.drift, &back, |m| {
+            answer_offered_mode(ctx, &m["id"], m.get("params"));
+        });
+    }
     match ctx.scenario {
         Scenario::Permission => permission(ctx, id),
         Scenario::Slow => slow(ctx, id),
@@ -326,6 +333,141 @@ fn modes_session_result() -> Value {
            "modes": {"currentModeId": "ask", "availableModes": modes}})
 }
 
+// ---- --modes -----------------------------------------------------------------------------
+
+/// `--modes <id>,<id>...[;start=<id>][;set=refuse|auth][;drift=<n>][;report=option]`: the modes of
+/// a scenario that offers none itself.
+pub struct OfferedModes {
+    /// Empty: `session/new` answers without `modes`, as without the flag.
+    ids: Vec<String>,
+    /// `currentModeId` of the `session/new` answer (default: the first one), and the mode a drift
+    /// goes back to.
+    start: String,
+    /// How every `session/set_mode` of an offered mode is refused.
+    set: Option<String>,
+    /// Before each turn the agent goes back to `start` this many times.
+    drift: usize,
+    /// A drift is reported by a `config_option_update` instead of a `current_mode_update`, and
+    /// so is every accepted `session/set_mode`.
+    by_option: bool,
+}
+
+impl OfferedModes {
+    pub fn parse(text: &str) -> Self {
+        let mut parts = text.split(';');
+        let ids: Vec<String> = parts
+            .next()
+            .unwrap_or_default()
+            .split(',')
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let mut modes = Self {
+            start: ids.first().cloned().unwrap_or_default(),
+            ids,
+            set: None,
+            drift: 0,
+            by_option: false,
+        };
+        for part in parts {
+            match part.split_once('=') {
+                Some(("start", id)) => modes.start = id.to_owned(),
+                Some(("set", how @ ("refuse" | "auth"))) => modes.set = Some(how.to_owned()),
+                Some(("drift", n)) => modes.drift = n.parse().unwrap_or_else(|_| exit(2)),
+                Some(("report", "option")) => modes.by_option = true,
+                _ => {
+                    eprintln!("mock-agent: unknown --modes option {part}");
+                    exit(2);
+                }
+            }
+        }
+        modes
+    }
+
+    fn report(&self, mode: &str) -> Value {
+        if !self.by_option {
+            return mode_update(mode);
+        }
+        let values: Vec<Value> = self
+            .ids
+            .iter()
+            .map(|id| json!({"value": id, "name": id}))
+            .collect();
+        config_option_update(json!([{"id": "mode", "name": "Mode", "category": "mode",
+            "type": "select", "currentValue": mode, "options": values}]))
+    }
+}
+
+/// `--modes`, unless the scenario offers modes itself.
+fn offered_modes(ctx: &Ctx) -> Option<&OfferedModes> {
+    let own = matches!(
+        ctx.scenario,
+        Scenario::Modes
+            | Scenario::ModesLocked
+            | Scenario::ModesAuthRequired
+            | Scenario::ConfigOptions
+            | Scenario::ConfigOptionsLocked
+            | Scenario::AgyLike
+    );
+    ctx.modes.as_ref().filter(|m| !own && !m.ids.is_empty())
+}
+
+fn new_session_result(ctx: &Ctx) -> Value {
+    let mut result = wire::new_session_result();
+    if let Some(modes) = offered_modes(ctx) {
+        let available: Vec<Value> = modes
+            .ids
+            .iter()
+            .map(|id| json!({"id": id, "name": id}))
+            .collect();
+        result["modes"] = json!({"currentModeId": modes.start, "availableModes": available});
+    }
+    result
+}
+
+fn answer_offered_mode(ctx: &Ctx, id: &Value, params: Option<&Value>) {
+    let Some(modes) = offered_modes(ctx) else {
+        return;
+    };
+    let wanted = param_str(params, "modeId");
+    let offered = modes.ids.iter().any(|m| m == wanted);
+    if modes.by_option && offered && modes.set.is_none() {
+        send(&modes.report(wanted));
+    }
+    send(&match modes.set.as_deref() {
+        _ if !offered => wire::error(id, -32602, "Invalid params"),
+        Some("auth") => wire::error_data(id, -32000, "Authentication required", failure_data()),
+        Some(_) => wire::error(id, -32603, "Mode change refused"),
+        None => wire::result(id, json!({})),
+    });
+}
+
+/// `n` times: sends `report`, then hands the client's `session/set_mode` to `answer`.
+fn drift(ctx: &Ctx, n: usize, report: &Value, answer: impl Fn(&Value)) {
+    for _ in 0..n {
+        send(report);
+        let deadline = Instant::now() + DRIFT_WAIT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match ctx.recv_timeout(left) {
+                None => break,
+                Some(Msg::Eof) => exit(0),
+                Some(Msg::Json(m)) if m["method"] == "session/set_mode" => {
+                    if let Some(call) = describe_set_call("session/set_mode", m.get("params")) {
+                        record_set_call(call);
+                    }
+                    answer(&m);
+                    break;
+                }
+                Some(Msg::Json(m)) => answer_stray(&m),
+            }
+        }
+    }
+}
+
+/// How long a drift waits for the client's `session/set_mode` before it goes on without one.
+const DRIFT_WAIT: Duration = Duration::from_secs(3);
+
 // ---- agy-like (P3-12) --------------------------------------------------------------------
 
 /// `--arg <version>` is reported verbatim; without it there is no `agentInfo` at all.
@@ -420,36 +562,16 @@ fn wait_for_file(file: &str) {
 
 const AGY_FILE_WAIT: Duration = Duration::from_secs(120);
 const AGY_SLOW_RESET: Duration = Duration::from_millis(1500);
-/// How long a drift waits for the client's `session/set_mode` before it goes on without one.
-const AGY_DRIFT_WAIT: Duration = Duration::from_secs(3);
 
 /// `n` times: reports mode `auto`, then answers the client's `session/set_mode`.
 fn agy_drift(ctx: &Ctx, n: usize) {
-    for _ in 0..n {
-        send(&mode_update("auto"));
-        let deadline = std::time::Instant::now() + AGY_DRIFT_WAIT;
-        loop {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            match ctx.recv_timeout(left) {
-                None => break,
-                Some(Msg::Eof) => exit(0),
-                Some(Msg::Json(m)) if m["method"] == "session/set_mode" => {
-                    if let Some(call) = describe_set_call("session/set_mode", m.get("params")) {
-                        record_set_call(call);
-                    }
-                    if AgyOptions::parse(ctx.arg.as_deref()).mirror {
-                        let auto = config_options(Some(("mode", "auto")));
-                        send(&json!({"jsonrpc":"2.0","method":"session/update",
-                            "params":{"sessionId":wire::SESSION_ID,"update":{
-                                "sessionUpdate":"config_option_update","configOptions":auto}}}));
-                    }
-                    agy_set_mode(ctx, &m["id"]);
-                    break;
-                }
-                Some(Msg::Json(m)) => answer_stray(&m),
-            }
+    drift(ctx, n, &mode_update("auto"), |m| {
+        if AgyOptions::parse(ctx.arg.as_deref()).mirror {
+            let auto = config_options(Some(("mode", "auto")));
+            send(&config_option_update(auto));
         }
-    }
+        agy_set_mode(ctx, &m["id"]);
+    });
 }
 
 /// `DRIFT: <n>` before the turn's end and `DRIFT-AFTER: <n>` after it ([`agy_drift`]);
@@ -534,6 +656,11 @@ fn config_session_result(changed: Option<(&str, &str)>) -> Value {
 fn mode_update(mode_id: &str) -> Value {
     json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":wire::SESSION_ID,
         "update":{"sessionUpdate":"current_mode_update","currentModeId":mode_id}}})
+}
+
+fn config_option_update(options: Value) -> Value {
+    json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":wire::SESSION_ID,
+        "update":{"sessionUpdate":"config_option_update","configOptions":options}}})
 }
 
 fn param_str<'a>(params: Option<&'a Value>, name: &str) -> &'a str {
@@ -1418,6 +1545,7 @@ mod tests {
             scenario,
             arg: None,
             nonce: None,
+            modes: None,
             stray_cancel: std::cell::Cell::new(false),
             rx,
         }

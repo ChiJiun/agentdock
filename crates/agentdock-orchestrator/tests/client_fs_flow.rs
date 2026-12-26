@@ -609,6 +609,7 @@ async fn reviewer_write_denied() {
     let coding = launch(&env, parent_cfg, None).await;
 
     let mut cfg = fs_config(&env, &target);
+    cfg.command.args.extend(REVIEWER_MODES.map(str::to_owned));
     cfg.role = SessionRole::Review;
     cfg.parent_session_id = Some(parent);
     let sid = cfg.session_id.clone();

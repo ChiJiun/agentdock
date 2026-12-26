@@ -31,7 +31,7 @@ use agentdock_store::{ArtifactStore, OpenOptions, Projector, Store, MIGRATIONS};
 
 use super::{
     all_events, force_kill_image, gone_within, image_running, path_dirs, seed_db, unique_mock_copy,
-    TempDir, ADAPTER,
+    TempDir, ADAPTER, REVIEWER_MODES,
 };
 
 /// Bound on every wait; generous because a loaded Windows host can take a minute per git call.
@@ -300,7 +300,8 @@ impl Fx {
     }
 
     /// A new `TaskService` (and new approval, check and publish services) over the fixture's
-    /// store, repositories and adapter, as the app builds them at startup.
+    /// store, repositories and adapter, as the app builds them at startup. A reviewer's mock gets
+    /// [`REVIEWER_MODES`] unless its arguments, after the test's own `edit_launch`, name `--modes`.
     pub fn build(&self, hooks: TaskTestHooks) -> TaskService {
         let approvals = Arc::new(ApprovalService::new(
             self.store.clone(),
@@ -368,6 +369,16 @@ impl Fx {
             });
             if let Some(f) = &user_on_launch {
                 f(cfg);
+            }
+        }));
+        let user_edit = hooks.edit_launch.take();
+        hooks.edit_launch = Some(Arc::new(move |cfg: &mut SessionConfig| {
+            if let Some(edit) = &user_edit {
+                edit(cfg);
+            }
+            let args = &mut cfg.command.args;
+            if cfg.role == SessionRole::Review && !args.iter().any(|a| a == "--modes") {
+                args.extend(REVIEWER_MODES.map(str::to_owned));
             }
         }));
         let svc = TaskService::new(

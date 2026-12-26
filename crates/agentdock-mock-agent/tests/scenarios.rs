@@ -999,6 +999,70 @@ fn early_update_prompts_follow_the_scripted_directives() {
     assert_eq!(chunk_texts(&msgs), ["hi"]);
 }
 
+fn set_mode(id: u64, mode: &str) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"method":"session/set_mode",
+           "params":{"sessionId":"mock-session-1","modeId":mode}})
+}
+
+/// `--modes`: the offered ids and the start mode, a drift back to it before the turn in either
+/// form, and only offered ids accepted.
+#[test]
+fn the_modes_flag_offers_modes_and_drifts_back() {
+    for (report, kind) in [
+        ("", "current_mode_update"),
+        (";report=option", "config_option_update"),
+    ] {
+        let modes = format!("read-only,agent;start=agent;drift=1{report}");
+        let mut c = start_with(&["--scenario", "scripted", "--modes", &modes]);
+        let (_, new) = c.handshake();
+        let offered = &new["result"]["modes"];
+        assert_eq!(offered["currentModeId"], "agent");
+        assert_eq!(offered["availableModes"][0]["id"], "read-only");
+        assert_eq!(offered["availableModes"][1]["id"], "agent");
+        send(&mut c, set_mode(3, "default"));
+        assert_eq!(c.read_json()["error"]["code"], -32602);
+        let reported = |msg: &Value| match kind {
+            "current_mode_update" => update_kind(msg, kind).unwrap()["currentModeId"].clone(),
+            _ => update_kind(msg, kind).unwrap()["configOptions"][0]["currentValue"].clone(),
+        };
+        let accepted = |c: &mut Conn, id: u64| {
+            send(c, set_mode(id, "read-only"));
+            if kind == "config_option_update" {
+                assert_eq!(reported(&c.read_json()), "read-only");
+            }
+            let answer = c.read_json();
+            assert!(is_response_to(&answer, id) && answer["result"].is_object());
+        };
+        accepted(&mut c, 4);
+        send(&mut c, prompt(5, "SAY: done"));
+        assert_eq!(reported(&c.read_json()), "agent");
+        accepted(&mut c, 6);
+        let rest = c.read_until(|v| is_response_to(v, 5));
+        assert_eq!(chunk_texts(&rest), ["done"]);
+    }
+}
+
+#[test]
+fn the_modes_flag_can_refuse_or_offer_nothing() {
+    for (set, code) in [("refuse", -32603), ("auth", -32000)] {
+        let modes = format!("auto,default;set={set}");
+        let mut c = start_with(&["--modes", &modes]);
+        let (_, new) = c.handshake();
+        assert_eq!(new["result"]["modes"]["currentModeId"], "auto");
+        send(&mut c, set_mode(3, "default"));
+        assert_eq!(c.read_json()["error"]["code"], code);
+    }
+    let mut c = start_with(&["--modes", ""]);
+    let (_, new) = c.handshake();
+    assert!(new["result"].get("modes").is_none());
+    send(&mut c, set_mode(3, "default"));
+    assert_eq!(c.read_json()["error"]["code"], -32601);
+    // A scenario with modes of its own ignores the flag.
+    let mut c = start_with(&["--scenario", "modes", "--modes", "default"]);
+    let (_, new) = c.handshake();
+    assert_eq!(new["result"]["modes"]["currentModeId"], "ask");
+}
+
 /// `agy-like`: the start mode, one report of `auto` per `DRIFT` that waits for the client's
 /// `session/set_mode`, and `reset=refuse` refusing every set request but the first.
 #[test]

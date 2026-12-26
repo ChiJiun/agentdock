@@ -210,8 +210,8 @@ fn plan_turn(prompted: Prompted, f: &Facts) -> Plan {
 /// `question_requests`) stops this function from compiling until it is decided here.
 ///
 /// The reviewer never takes the adapter's `permission_mode`: a mode that accepts edits by itself
-/// (`acceptEdits`) would let it write without the request ever reaching `decide_reviewer`. `None`
-/// leaves the agent in its default asking mode; an adapter-chosen read-only mode is a follow-up.
+/// (`acceptEdits`) would let it write without the request ever reaching `decide_reviewer`.
+/// `SessionRuntime::launch` picks the mode of a review session from what the agent offers.
 fn reviewer_config(base: SessionConfig, parent: SessionId) -> SessionConfig {
     let SessionConfig {
         task_id,

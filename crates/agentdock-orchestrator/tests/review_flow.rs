@@ -1746,6 +1746,139 @@ async fn an_antigravity_reviewer_that_keeps_leaving_default_mode_is_closed() {
     assert_replays(&fx.store);
 }
 
+// ---- the mode of every other reviewer ------------------------------------------------------------
+
+/// A task in `review` whose reviewer offers `modes` (the mock's `--modes`) and would answer with a
+/// mergeable verdict. Also the methods the reviewer receives (a file).
+async fn moded_review(tag: &str, modes: &str) -> (Fx, TaskId, std::path::PathBuf) {
+    let records = TempDir::new(tag);
+    let record = records.path().join("reviewer.ndjson");
+    let file = record.to_string_lossy().into_owned();
+    let args = ["--scenario", "scripted", "--arg", MERGEABLE];
+    let moded = reviewer_edit(&[&args[..], &["--record", &file, "--modes", modes]].concat());
+    let edit: EditLaunchFn = Arc::new(move |cfg: &mut SessionConfig| {
+        moded(cfg);
+        // Keeps the record's directory for as long as the service lives.
+        let _ = &records;
+    });
+    let fx = Fx::with(tag, opts(edit, TaskTestHooks::default())).await;
+    let task = to_review(&fx).await;
+    (fx, task, record)
+}
+
+/// The mode ids of claude-agent-acp and codex-acp, which both start in a mode that does not ask.
+/// codex-acp reports every change of its mode with `config_option_update` only.
+const CLAUDE_MODES: &str = "auto,default,acceptEdits,plan,bypassPermissions";
+const CODEX_MODES: &str = "agent,read-only,workspace-write,agent-full-access;report=option";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reviewer_is_in_an_asking_mode_before_its_brief() {
+    for (modes, mode) in [(CLAUDE_MODES, "default"), (CODEX_MODES, "read-only")] {
+        let (fx, task, record) = moded_review("rv-mode-set", modes).await;
+        fx.wait_review_settled(&task).await;
+        verdicts(&fx, &task, 1).await;
+        let set = format!("session/set_mode {mode}");
+        assert_eq!(
+            methods(&record)[..4],
+            ["initialize", "session/new", &set, "session/prompt"]
+        );
+        let sets = methods(&record).iter().filter(|m| **m == set).count();
+        assert_eq!(
+            sets, 1,
+            "the agent's own report of {mode} asks for no reset"
+        );
+        let reviewer = reviewers(&fx, &task).remove(0);
+        let config = fx.store.session_config(&reviewer.id).unwrap().unwrap();
+        assert!(!config.mode_drifted());
+        let snapshot = config.snapshot.unwrap();
+        assert_eq!(snapshot.requested_permission_mode.as_deref(), Some(mode));
+        assert_eq!(snapshot.permission_mode.value.as_deref(), Some(mode));
+        fx.svc().cancel(&task).await.unwrap();
+        fx.no_process_left().await;
+        assert_replays(&fx.store);
+    }
+}
+
+/// Without an asking mode the policy would not see the reviewer's writes: the round ends with the
+/// reason, and completing without a pull request stays possible.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reviewer_without_an_asking_mode_gets_no_brief() {
+    for modes in ["", "ask,code"] {
+        let (fx, task, record) = moded_review("rv-mode-none", modes).await;
+        let failure = round_failure(&fx, &task).await;
+        assert_eq!(failure.code, ReviewFailureCode::LaunchFailed);
+        let detail = failure.detail.unwrap();
+        assert!(
+            detail.contains("read-only") && detail.contains("default"),
+            "{detail}"
+        );
+        assert_eq!(methods(&record), ["initialize", "session/new"]);
+        verdicts(&fx, &task, 0).await;
+        assert_eq!(fx.state(&task), TaskState::Review);
+        fx.svc().accept_without_pr(&task, &[]).await.unwrap();
+        assert_eq!(fx.state(&task), TaskState::Completed);
+        fx.no_process_left().await;
+        assert_replays(&fx.store);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reviewer_whose_mode_is_refused_gets_no_brief() {
+    for (set, code) in [
+        ("refuse", ReviewFailureCode::LaunchFailed),
+        ("auth", ReviewFailureCode::AuthRequired),
+    ] {
+        let modes = format!("{CLAUDE_MODES};set={set}");
+        let (fx, task, record) = moded_review("rv-mode-refused", &modes).await;
+        let failure = round_failure(&fx, &task).await;
+        assert_eq!(failure.code, code);
+        let detail = failure.detail.unwrap();
+        assert!(!detail.contains("ghp_0"), "{detail}");
+        assert_eq!(
+            methods(&record),
+            ["initialize", "session/new", SET_DEFAULT],
+            "{set}"
+        );
+        verdicts(&fx, &task, 0).await;
+        assert_eq!(fx.state(&task), TaskState::Review);
+        fx.svc().cancel(&task).await.unwrap();
+        fx.no_process_left().await;
+        assert_replays(&fx.store);
+    }
+}
+
+/// As for Antigravity: three resets, to the mode this reviewer was given, then it is closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reviewer_that_keeps_leaving_its_mode_is_closed() {
+    for (modes, mode) in [
+        (format!("{CLAUDE_MODES};drift=4"), "default"),
+        (format!("{CODEX_MODES};drift=4"), "read-only"),
+    ] {
+        let (fx, task, record) = moded_review("rv-mode-drift", &modes).await;
+        fx.wait_task(&task, TaskState::Interrupted).await;
+        let evs = fx.task_events(&task);
+        let interruption = &interruptions(&evs)[0].payload["interruption"];
+        assert_eq!(interruption["reason"], "session_unavailable");
+        assert_eq!(interruption["phase"], "review");
+        let reviewer = reviewers(&fx, &task).remove(0);
+        assert_eq!(reviewer.state, SessionState::Failed);
+        let failed = session_change(&evs, &reviewer.id, "active", "failed").unwrap();
+        let error = &failed.payload["error"];
+        assert_eq!(error["code"], "agent_mode_reset_failed");
+        assert!(
+            error["message"].as_str().unwrap().ends_with(mode),
+            "{error}"
+        );
+        assert!(of_type(&evs, "session.review_verdict_recorded").is_empty());
+        let mut calls = methods(&record);
+        calls.retain(|c| c.starts_with("session/set_mode"));
+        assert_eq!(calls, vec![format!("session/set_mode {mode}"); 1 + 3]);
+        fx.svc().cancel(&task).await.unwrap();
+        fx.no_process_left().await;
+        assert_replays(&fx.store);
+    }
+}
+
 /// H9 and T06: a task that resumes into `review` gets a fresh reviewer, a child of the new
 /// implementation session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1807,21 +1940,21 @@ fn fault_at(at: ReviewFault) -> TaskTestHooks {
 }
 
 /// The reviewer never takes the adapter's permission mode (`acceptEdits` would let it write
-/// without a request reaching `decide_reviewer`; the mock agent only offers `plan`, which is the
-/// mode used here); `client_fs` and the fs-guard paths are the
+/// without a request reaching `decide_reviewer`); `client_fs` and the fs-guard paths are the
 /// coding session's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reviewer_does_not_take_the_adapters_permission_mode() {
-    // The mock answers no `session/set_mode` and has no fs: the launch itself runs without the
-    // copied values, while `Launched` records them as the config had them before this edit.
+    // The mock has no fs: the launch itself runs without the copied value, while `Launched`
+    // records it as the config had it before this edit.
     let reviewer_args = verdict_edit(MERGEABLE);
     let edit: EditLaunchFn = Arc::new(move |cfg: &mut SessionConfig| {
-        cfg.permission_mode = None;
         cfg.client_fs = false;
         reviewer_args(cfg);
+        let modes = ["--modes", CLAUDE_MODES].map(str::to_owned);
+        cfg.command.args.extend(modes);
     });
     let mut o = opts(edit, TaskTestHooks::default());
-    o.permission_mode = Some("plan".to_owned());
+    o.permission_mode = Some("acceptEdits".to_owned());
     o.client_fs = true;
     let fx = Fx::with("rv-mode", o).await;
     let task = to_review(&fx).await;
@@ -1837,10 +1970,16 @@ async fn reviewer_does_not_take_the_adapters_permission_mode() {
         .unwrap();
     assert_eq!(
         coding.permission_mode.as_deref(),
-        Some("plan"),
+        Some("acceptEdits"),
         "the adapter's mode reached the coding session"
     );
     assert_eq!(review.permission_mode, None);
+    let requested = |session: &SessionId| {
+        let config = fx.store.session_config(session).unwrap().unwrap();
+        config.snapshot.unwrap().requested_permission_mode
+    };
+    assert_eq!(requested(&coding.session).as_deref(), Some("acceptEdits"));
+    assert_eq!(requested(&review.session).as_deref(), Some("default"));
     assert!(coding.client_fs && review.client_fs);
     assert!(!coding.agent_config_paths.is_empty());
     assert_eq!(review.agent_config_paths, coding.agent_config_paths);

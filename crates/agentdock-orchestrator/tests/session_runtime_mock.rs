@@ -113,7 +113,7 @@ async fn review_session_records_role_and_parent() {
     let parent = parent_cfg.session_id.clone();
     let coding = launch(&env, parent_cfg, &handler).await;
 
-    let mut cfg = env.config(mock_agent(), "echo", &[]);
+    let mut cfg = env.config(mock_agent(), "echo", &REVIEWER_MODES);
     cfg.role = SessionRole::Review;
     cfg.parent_session_id = Some(parent.clone());
     let sid = cfg.session_id.clone();
@@ -1194,6 +1194,110 @@ async fn unoffered_mode_fails_launch() {
         force_kill_image(&exe);
     }
     assert!(gone, "the agent process is still running");
+    assert_replays(&env.store);
+}
+
+/// The methods in a `--record` file, `session/set_mode` with its mode.
+fn methods(record: &std::path::Path) -> Vec<String> {
+    let text = std::fs::read_to_string(record).unwrap();
+    text.lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .map(|m| match m["params"]["modeId"].as_str() {
+            Some(mode) => format!("{} {mode}", m["method"].as_str().unwrap()),
+            None => m["method"].as_str().unwrap().to_owned(),
+        })
+        .collect()
+}
+
+/// AgentDock picks the mode of a review session only: a coding session without a saved mode gets
+/// no `session/set_mode`, not even when the agent changes its mode by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_review_session_is_put_in_an_asking_mode() {
+    let modes = "auto,read-only,acceptEdits;drift=1";
+    let set_read_only = vec!["session/set_mode read-only"];
+    for (role, saved, set) in [
+        (SessionRole::Primary, None, vec![]),
+        (SessionRole::Repair, None, vec![]),
+        (SessionRole::Review, None, set_read_only.clone()),
+        // The adapter's saved mode never reaches a reviewer.
+        (SessionRole::Review, Some("acceptEdits"), set_read_only),
+    ] {
+        let env = Env::new("mode by role");
+        let handler = FakeHandler::new(Mode::Passive, &env.store);
+        let record = env.dir.path().join("received.ndjson");
+        let extra = ["--modes", modes, "--record", record.to_str().unwrap()];
+        let mut cfg = env.config(mock_agent(), "echo", &extra);
+        cfg.role = role;
+        cfg.permission_mode = saved.map(str::to_owned);
+        let sid = cfg.session_id.clone();
+        let rt = launch(&env, cfg, &handler).await;
+        rt.prompt("hi", PromptOrigin::User).await.unwrap();
+        // The reset of the drift that comes with the first turn.
+        let resets = set.clone();
+        let want: Vec<&str> = ["initialize", "session/new"]
+            .into_iter()
+            .chain(set)
+            .chain(["session/prompt"])
+            .chain(resets)
+            .collect();
+        assert_eq!(methods(&record), want, "{role:?} {saved:?}");
+        let evs = env.events();
+        let snap = ready_snapshot(&of_session(&evs, &sid)).payload.clone();
+        let requested = snap.get("requested_permission_mode");
+        if role == SessionRole::Review {
+            assert_eq!(requested.unwrap(), "read-only");
+            // Ready, the drift, and back.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let modes = loop {
+                let evs = env.events();
+                let modes: Vec<_> = config_events(&of_session(&evs, &sid))
+                    .iter()
+                    .map(|e| e.payload["permission_mode"]["value"].clone())
+                    .collect();
+                if modes.len() == 3 {
+                    break modes;
+                }
+                assert!(Instant::now() < deadline, "{modes:?}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            assert_eq!(modes, ["read-only", "auto", "read-only"]);
+        } else {
+            assert_eq!(requested, None, "{role:?}");
+            reported(&snap["permission_mode"], "auto", "acp_session_modes");
+        }
+        rt.shutdown(SessionOutcome::Cancelled).await.unwrap();
+        assert_replays(&env.store);
+    }
+}
+
+/// No asking mode on offer: a review session fails before S02, also when the saved mode is one
+/// the agent does offer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_review_session_never_falls_back_to_the_saved_mode() {
+    let env = Env::new("no asking mode");
+    let handler = FakeHandler::new(Mode::Passive, &env.store);
+    let record = env.dir.path().join("received.ndjson");
+    let extra = [
+        "--modes",
+        "auto,acceptEdits",
+        "--record",
+        record.to_str().unwrap(),
+    ];
+    let mut cfg = env.config(mock_agent(), "echo", &extra);
+    cfg.role = SessionRole::Review;
+    cfg.permission_mode = Some("acceptEdits".into());
+    let sid = cfg.session_id.clone();
+    let err = launch_with(&env, cfg, &handler).await.unwrap_err();
+    assert!(matches!(err, OrchestratorError::LaunchFailed(_)), "{err:?}");
+    assert_eq!(methods(&record), ["initialize", "session/new"]);
+    let evs = env.events();
+    let ses = of_session(&evs, &sid);
+    assert_eq!(
+        transitions(&ses),
+        [t("starting", "failed", "launch_failed")]
+    );
+    let error = &last_transition(&ses).payload["error"];
+    assert_eq!(error["code"], "permission_mode_unavailable");
     assert_replays(&env.store);
 }
 

@@ -202,7 +202,7 @@ async fn coding_session(h: &H, scenario: &str) -> (SessionId, Arc<SessionRuntime
 
 /// A `review` session (child of `parent`) of the mock agent.
 async fn reviewer(h: &H, parent: &SessionId, scenario: &str) -> (SessionId, Arc<SessionRuntime>) {
-    let mut cfg = h.env.config(mock_agent(), scenario, &[]);
+    let mut cfg = h.env.config(mock_agent(), scenario, &REVIEWER_MODES);
     cfg.role = SessionRole::Review;
     cfg.parent_session_id = Some(parent.clone());
     let id = cfg.session_id.clone();

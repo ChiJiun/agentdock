@@ -16,7 +16,7 @@ use std::process::exit;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::Duration;
 
-use scenarios::Scenario;
+use scenarios::{OfferedModes, Scenario};
 use serde_json::Value;
 
 /// Upper bound for every sleep, so a failing test never leaves a permanent process.
@@ -37,6 +37,8 @@ pub struct Ctx {
     pub arg: Option<String>,
     /// `--nonce`, read only by `scripted`.
     pub nonce: Option<String>,
+    /// `--modes`, ignored by the scenarios that offer modes themselves.
+    pub modes: Option<OfferedModes>,
     /// `scripted` / `early-update`: a `session/cancel` arrived while no prompt was running; the
     /// next prompt reports it first (text chunk `STRAY-CANCEL`).
     pub stray_cancel: Cell<bool>,
@@ -85,12 +87,13 @@ struct Config {
     scenario: Scenario,
     arg: Option<String>,
     nonce: Option<String>,
+    modes: Option<OfferedModes>,
     record: Option<PathBuf>,
 }
 
 fn usage_exit(message: &str) -> ! {
     eprintln!("{message}");
-    eprintln!("usage: agentdock-mock-agent [acp] [--scenario <name>] [--arg <text>] [--nonce <hex>] [--record <file>]");
+    eprintln!("usage: agentdock-mock-agent [acp] [--scenario <name>] [--arg <text>] [--nonce <hex>] [--modes <list>] [--record <file>]");
     exit(2);
 }
 
@@ -98,6 +101,7 @@ fn parse_args() -> Config {
     let mut scenario_name = String::from("echo");
     let mut arg = None;
     let mut nonce = None;
+    let mut modes = None;
     let mut record = None;
     let mut args = std::env::args_os().skip(1).peekable();
     // The subcommand the built-in Antigravity entry must start with (P3-12).
@@ -112,6 +116,7 @@ fn parse_args() -> Config {
             "--scenario" => scenario_name = value("--scenario"),
             "--arg" => arg = Some(value("--arg")),
             "--nonce" => nonce = Some(value("--nonce")),
+            "--modes" => modes = Some(OfferedModes::parse(&value("--modes"))),
             "--record" => record = Some(PathBuf::from(value("--record"))),
             other => usage_exit(&format!("unknown argument {other}")),
         }
@@ -121,6 +126,7 @@ fn parse_args() -> Config {
             scenario,
             arg,
             nonce,
+            modes,
             record,
         },
         None => {
@@ -187,6 +193,7 @@ fn main() {
         scenario: cfg.scenario,
         arg: cfg.arg,
         nonce: cfg.nonce,
+        modes: cfg.modes,
         stray_cancel: Cell::new(false),
         rx: spawn_reader(cfg.record),
     };

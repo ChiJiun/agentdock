@@ -5,17 +5,18 @@
 Test-only ACP v1 agent (packet P3-3, issue #6). It speaks raw NDJSON on stdin/stdout, with no ACP SDK, because the hostile scenarios must break the protocol on purpose (wrong version, invalid UTF-8, oversized lines). Dependencies: `serde_json` only; no other AgentDock crate.
 
 ```text
-agentdock-mock-agent [acp] [--scenario <name>] [--arg <text>] [--nonce <hex>] [--record <file>]
+agentdock-mock-agent [acp] [--scenario <name>] [--arg <text>] [--nonce <hex>] [--modes <list>] [--record <file>]
 ```
 
 - `--record <file>` (any scenario): every received message that has a `method` is appended to `<file>` as one JSON line the moment it is read, before the scenario handles it (a file that cannot be written ends the mock with exit code 3). Tests use it to prove what the client did or did not send (P3-11: no `session/prompt`, `authenticate`, `session/set_mode`).
 
+- `--modes <id>,<id>...[;start=<id>][;set=refuse|auth][;drift=<n>][;report=option]` (any scenario that does not offer modes itself; `modes*`, `config-options*` and `agy-like` ignore it): `session/new` also answers `modes` with these ids and current `start` (default: the first one); an empty list answers without `modes`. `session/set_mode` with an offered id → empty result, or with `set=refuse` error `-32603` `Mode change refused`, with `set=auth` error `-32000` `Authentication required` (the fake secrets of `auth-required` in `data`); any other id → `-32602`. `drift=<n>`: before every turn, `n` times `current_mode_update` back to `start`, each followed by up to 3 s of waiting for (and answering) the client's `session/set_mode`; `report=option` reports it with a `config_option_update` (category `mode`) instead, and also every accepted `session/set_mode` right before its answer, as codex-acp does. Without the flag nothing changes. A reviewer of AgentDock starts only in an agent that offers `read-only` or `default`, so every test that launches a `review` session needs it.
 - Default scenario: `echo`. An unknown scenario prints `unknown scenario` to stderr and exits with code 2 (so do unknown arguments).
 - A first argument `acp` is ignored: it is the only argument a built-in Antigravity entry may have (P3-12); tests add the mock's own arguments when they start it.
 - `--arg` is read only by `permission-fault`, `scripted`, `fs-client`, `stderr-env`, `agy-like` and the four scenarios that handle set requests (`modes`, `modes-locked`, `config-options`, `config-options-locked`, see below); `--nonce` only by `scripted`. Every other scenario ignores them.
 - Wire format: field names are camelCase (`sessionId`, `stopReason`, `toolCallId`, `sessionUpdate`), enum values are snake_case (`agent_message_chunk`, `allow_once`, `end_turn`). Names were checked against `agent-client-protocol-schema` 1.21.2.
 - Every sleep is bounded (600 s). A write to a closed stdout pipe ends the process with exit code 0.
-- Requests the scenario does not handle are answered with JSON-RPC error `-32601` (for example `session/set_mode` outside the `modes*` scenarios and `agy-like`, `session/set_config_option` outside `config-options` and `config-options-locked`). Lines that do not parse as JSON are ignored. EOF on stdin ends the process (exit 0), except `stubborn`.
+- Requests the scenario does not handle are answered with JSON-RPC error `-32601` (for example `session/set_mode` outside the `modes*` scenarios and `agy-like` when there is no `--modes`, `session/set_config_option` outside `config-options` and `config-options-locked`). Lines that do not parse as JSON are ignored. EOF on stdin ends the process (exit 0), except `stubborn`.
 - The `scripted` edit flow writes `edited-by-mock` to the path named in the prompt. This is a test tool: never point it at real files.
 
 ## Scenarios
