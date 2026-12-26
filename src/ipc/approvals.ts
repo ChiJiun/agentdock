@@ -23,6 +23,10 @@ export type ResolveError = typeof RESOLVE_ERRORS[number];
 export const DECISIONS = ['approve', 'deny'] as const;
 export type Decision = typeof DECISIONS[number];
 
+/** IPC-only: authority = Rust `ReportedEffect` (crates/agentdock-orchestrator/src/reported_changes.rs); approval_values.json `reported_effects`. */
+export const REPORTED_EFFECTS = ['new_file', 'emptied', 'edited', 'no_text', 'not_reported'] as const;
+export type ReportedEffect = typeof REPORTED_EFFECTS[number];
+
 /** P4-4 §5: poll while a task is shown (P8-2 replaces this with the event subscription). */
 export const APPROVALS_POLL_MS = 1000;
 
@@ -48,6 +52,15 @@ export const segmentHides = (s: Segment): boolean => s.kind === 'redacted' && s.
 /** The card does not show all of the input here: a length cut or the depth bound. */
 export const segmentCuts = (s: Segment): boolean => s.kind === 'truncated' || (s.kind === 'redacted' && s.rule === DEPTH_RULE);
 
+/** One change the agent reported before it asked: its own claim, never verified (#253). */
+export interface ReportedChange {
+  /** Redacted for display, like a location. */
+  path: Segment[];
+  effect: ReportedEffect;
+  /** The path is one of the request's `locations`, character for character. */
+  listed: boolean;
+}
+
 export interface ApprovalView {
   approval_id: string;          // apr_ + 26 Crockford chars
   task_id: string;
@@ -64,9 +77,15 @@ export interface ApprovalView {
   command_redacted: boolean;
   /** `toolCall.locations[].path`, redacted for display, as segments. */
   locations: Segment[][];
-  /** Like `command_redacted`, for a location. */
+  /** Like `command_redacted`, for a location or a reported path. */
   locations_redacted: boolean;
-  /** Text of `command` or a location looks like a marker (lookalike.rs): the card warns; approving is not refused for it. */
+  /** Only for a request that shows neither input nor content (Codex): what the agent reported earlier, then the locations it reported nothing for. */
+  reported_changes: ReportedChange[];
+  /** The agent reported more changes than `reported_changes` lists. */
+  reported_more: boolean;
+  /** A file change that shows neither input nor content, and nothing was reported either. */
+  changes_unseen: boolean;
+  /** Text of `command`, a location or a reported path looks like a marker (lookalike.rs): the card warns; approving is not refused for it. */
   marker_lookalike: boolean;
   /** The card cannot show all of what runs (the command, its original or a location was cut, or the request carries content, a location or a number the card cannot show): the backend refuses to approve (`incomplete`); only Deny. */
   incomplete: boolean;
@@ -102,6 +121,9 @@ export function isSegment(v: unknown): v is Segment {
 
 const isSegments = (v: unknown): v is Segment[] => Array.isArray(v) && v.every(isSegment);
 
+const isReportedChange = (v: unknown): v is ReportedChange =>
+  isObj(v) && isSegments(v.path) && oneOf(REPORTED_EFFECTS)(v.effect) && typeof v.listed === 'boolean';
+
 export function isApprovalView(v: unknown): v is ApprovalView {
   return isObj(v) &&
     isString(v.approval_id) && ID.test(v.approval_id) &&
@@ -114,6 +136,9 @@ export function isApprovalView(v: unknown): v is ApprovalView {
     typeof v.command_redacted === 'boolean' &&
     Array.isArray(v.locations) && v.locations.every(isSegments) &&
     typeof v.locations_redacted === 'boolean' &&
+    Array.isArray(v.reported_changes) && v.reported_changes.every(isReportedChange) &&
+    typeof v.reported_more === 'boolean' &&
+    typeof v.changes_unseen === 'boolean' &&
     typeof v.marker_lookalike === 'boolean' &&
     typeof v.incomplete === 'boolean' &&
     optional(v.agent_review, isString) &&
@@ -127,11 +152,14 @@ export function isApprovalView(v: unknown): v is ApprovalView {
 export interface ApprovalReveal {
   command?: string;
   locations: string[];
+  /** The paths of `ApprovalView.reported_changes`, in the same order. */
+  reported: string[];
 }
 
 export function isApprovalReveal(v: unknown): v is ApprovalReveal {
   return isObj(v) && optional(v.command, isString) &&
-    Array.isArray(v.locations) && v.locations.every(isString);
+    Array.isArray(v.locations) && v.locations.every(isString) &&
+    Array.isArray(v.reported) && v.reported.every(isString);
 }
 
 /**

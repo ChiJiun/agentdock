@@ -9,13 +9,15 @@
 //! never reaches the classifier or a policy rule: a report that looks like an ordinary edit would
 //! otherwise let an Allow rule approve a delete (#252).
 
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::bound::{LOCATION, TOOL_CALL_ID};
 
 /// What the structure of one reported diff says. `_meta` is never read: its values are the
 /// adapter's own and codex-acp marks a move as an update.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ReportedEffect {
     /// No `oldText`.
     NewFile,
@@ -24,6 +26,8 @@ pub enum ReportedEffect {
     Edited,
     /// Neither text: a rename without an edit, or an empty file.
     NoText,
+    /// Not a diff: a path of the request that no reported change names. Only the card sets it.
+    NotReported,
 }
 
 /// The changes one tool call reported. `Debug` prints sizes only: a path may hold a secret.

@@ -4,13 +4,15 @@
 //!
 //! IPC-only values (CONVENTIONS §0 rule 10 (a); P4-4 mirrors them to TS through
 //! `src-tauri/tests/fixtures/ipc/approval_values.json`): the error codes of
-//! [`approval_error_code`], the `decision` parameter ([`Decision`]), [`PolicyHint`] and the
-//! `kind` of a [`Segment`]. A
+//! [`approval_error_code`], the `decision` parameter ([`Decision`]), [`PolicyHint`], the `kind`
+//! of a [`Segment`] and the `effect` of a [`ReportedChange`]. A
 //! malformed task or approval id is `not_found`, like an unknown one; a malformed fingerprint is
 //! `fingerprint_mismatch` (it cannot be the one shown).
 
 use agentdock_core::{ApprovalId, ApprovalSource, PolicyClass, Sha256Hex, TaskId, Timestamp};
-use agentdock_orchestrator::{ApprovalError, PendingApproval, Segment, UserDecision};
+use agentdock_orchestrator::{
+    ApprovalError, PendingApproval, ReportedChange, Segment, UserDecision,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::commands::IpcError;
@@ -72,9 +74,17 @@ pub struct ApprovalView {
     pub command_redacted: bool,
     /// `toolCall.locations[].path`, redacted for display, as segments.
     pub locations: Vec<Vec<Segment>>,
-    /// A redaction rule replaced part of a location; like `command_redacted`.
+    /// A redaction rule replaced part of a location or of a reported path; like
+    /// `command_redacted`.
     pub locations_redacted: bool,
-    /// Text of `command` or a location looks like a marker: a warning, never a reason to refuse.
+    /// What the agent reported about this tool call before it asked, unverified (#253): only for
+    /// a request that shows neither input nor content.
+    pub reported_changes: Vec<ReportedChange>,
+    /// The agent reported more changes than `reported_changes` lists.
+    pub reported_more: bool,
+    /// A file change that shows neither input nor content, and nothing was reported either.
+    pub changes_unseen: bool,
+    /// Text of `command`, a location or a reported path looks like a marker: a warning, never a reason to refuse.
     pub marker_lookalike: bool,
     /// The card cannot show all of what runs (a length bound cut the command, its original or a
     /// location): approving is `incomplete`, only denying is possible (#149 round 3 review).
@@ -108,6 +118,9 @@ impl ApprovalView {
             command_redacted: p.command_redacted,
             locations: p.locations,
             locations_redacted: p.locations_redacted,
+            reported_changes: p.reported_changes,
+            reported_more: p.reported_more,
+            changes_unseen: p.changes_unseen,
             marker_lookalike: p.marker_lookalike,
             incomplete: p.incomplete,
             agent_review: p.agent_review,
@@ -133,6 +146,9 @@ impl std::fmt::Debug for ApprovalView {
             .field("command_redacted", &self.command_redacted)
             .field("locations", &self.locations.len())
             .field("locations_redacted", &self.locations_redacted)
+            .field("reported_changes", &self.reported_changes.len())
+            .field("reported_more", &self.reported_more)
+            .field("changes_unseen", &self.changes_unseen)
             .field("marker_lookalike", &self.marker_lookalike)
             .field("incomplete", &self.incomplete)
             .field("has_agent_review", &self.agent_review.is_some())
@@ -166,6 +182,8 @@ pub struct ApprovalRevealView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
     pub locations: Vec<String>,
+    /// The paths of `ApprovalView::reported_changes`, in the same order.
+    pub reported: Vec<String>,
 }
 
 impl std::fmt::Debug for ApprovalRevealView {
@@ -282,6 +300,7 @@ pub(crate) async fn approval_reveal_in(
     Ok(ApprovalRevealView {
         command: r.command,
         locations: r.locations,
+        reported: r.reported,
     })
 }
 
@@ -289,6 +308,7 @@ pub(crate) async fn approval_reveal_in(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use agentdock_orchestrator::ReportedEffect;
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -394,6 +414,9 @@ mod tests {
             command_redacted: false,
             locations: vec![],
             locations_redacted: false,
+            reported_changes: vec![],
+            reported_more: false,
+            changes_unseen: false,
             marker_lookalike: false,
             incomplete: false,
             agent_review: None,
@@ -416,6 +439,9 @@ mod tests {
                 "command_redacted": false,
                 "locations": [],
                 "locations_redacted": false,
+                "reported_changes": [],
+                "reported_more": false,
+                "changes_unseen": false,
                 "marker_lookalike": false,
                 "incomplete": false,
                 "operation_fingerprint": fingerprint(),
@@ -432,6 +458,13 @@ mod tests {
             locations: vec![vec![Segment::Text {
                 text: "src/s3cr3t".into(),
             }]],
+            reported_changes: vec![ReportedChange {
+                path: vec![Segment::Text {
+                    text: "to/s3cr3t".into(),
+                }],
+                effect: ReportedEffect::Edited,
+                listed: false,
+            }],
             agent_review: Some("s3cr3t".into()),
             ..view
         };
@@ -444,22 +477,25 @@ mod tests {
         let view = ApprovalRevealView {
             command: Some("curl -H 'Cookie: s3cr3t' x".into()),
             locations: vec!["src/s3cr3t".into()],
+            reported: vec!["to/s3cr3t".into()],
         };
         assert_eq!(
             serde_json::to_value(&view).unwrap(),
             serde_json::json!({
                 "command": "curl -H 'Cookie: s3cr3t' x",
-                "locations": ["src/s3cr3t"]
+                "locations": ["src/s3cr3t"],
+                "reported": ["to/s3cr3t"]
             })
         );
         assert!(!format!("{view:?}").contains("s3cr3t"));
         let none = ApprovalRevealView {
             command: None,
             locations: vec![],
+            reported: vec![],
         };
         assert_eq!(
             serde_json::to_value(&none).unwrap(),
-            serde_json::json!({"locations": []})
+            serde_json::json!({"locations": [], "reported": []})
         );
     }
 
