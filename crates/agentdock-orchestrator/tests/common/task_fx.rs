@@ -18,7 +18,7 @@ use agentdock_core::{
 use agentdock_integrations::git::Git;
 use agentdock_integrations::github::read::IssueRow;
 use agentdock_integrations::github::Gh;
-use agentdock_integrations::worktree::WorktreeManager;
+use agentdock_integrations::worktree::{WorktreeManager, WorktreePlan};
 use agentdock_orchestrator::checks::CheckService;
 use agentdock_orchestrator::{
     ApprovalService, GitHubAccess, NewTask, ProjectServices, ProjectUnavailable, PublishService,
@@ -30,7 +30,8 @@ use agentdock_policy::trust::TrustStatus;
 use agentdock_store::{ArtifactStore, OpenOptions, Projector, Store, MIGRATIONS};
 
 use super::{
-    all_events, force_kill_image, gone_within, image_running, unique_mock_copy, TempDir, ADAPTER,
+    all_events, force_kill_image, gone_within, image_running, path_dirs, seed_db, unique_mock_copy,
+    TempDir, ADAPTER,
 };
 
 /// Bound on every wait; generous because a loaded Windows host can take a minute per git call.
@@ -58,10 +59,6 @@ pub fn isolate_git_env() {
         std::env::set_var("GIT_CONFIG_GLOBAL", &global);
         path
     });
-}
-
-pub fn path_dirs() -> Vec<PathBuf> {
-    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect()
 }
 
 pub fn git_exe() -> PathBuf {
@@ -97,6 +94,24 @@ pub fn git_ok(dir: &Path, args: &[&str]) {
         out.status.success(),
         "git {args:?}: {}",
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The branch and worktree of `plan` as `WorktreeManager::create` leaves them, with one git
+/// process instead of 24. For tests whose subject starts after the worktree exists.
+pub fn add_worktree(plan: &WorktreePlan) {
+    let path = plan.path.to_str().unwrap();
+    git_ok(
+        plan.repo.as_path(),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--no-track",
+            "-b",
+            &plan.branch,
+            path,
+        ],
     );
 }
 
@@ -228,6 +243,7 @@ impl Fx {
             path: app_data.join("事件 store.db"),
             authority: AuthorityId::local(),
         };
+        seed_db(&open.path);
         let store = match opts.projector {
             Some(projector) => Store::open_with(open, projector, MIGRATIONS),
             None => Store::open(open),

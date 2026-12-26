@@ -206,9 +206,7 @@ fn fixture_projections_match_an_independent_derivation() {
         let name = &fx.name;
         let dir = common::temp_dir();
         let store = Store::open(common::opts(&dir)).unwrap();
-        for env in fx.events.clone() {
-            store.replay_fixture_event(env).unwrap();
-        }
+        common::replay(&store, name, &fx.events);
         let mut got = BTreeMap::new();
         for task in store.tasks().unwrap() {
             let view = TaskView {
@@ -290,9 +288,7 @@ fn rebuild_matches_append_for_every_fixture() {
         let name = &fx.name;
         let dir = common::temp_dir();
         let store = Store::open(common::opts(&dir)).unwrap();
-        for env in fx.events.clone() {
-            store.replay_fixture_event(env).unwrap();
-        }
+        common::replay(&store, name, &fx.events);
         let db = common::opts(&dir).path;
         let appended = dump_projections(&db);
         assert!(!appended["tasks"].is_empty(), "{name}: no task rows");
@@ -368,9 +364,7 @@ fn session_config_backfill_matches_the_projector() {
         let path = common::opts(&dir).path;
         {
             let store = Store::open(common::opts(&dir)).unwrap();
-            for env in fx.events.clone() {
-                store.replay_fixture_event(env).unwrap();
-            }
+            common::replay(&store, name, &fx.events);
         }
         let projected = session_config_columns(&path);
         snapshots += projected.iter().filter(|r| r.1.is_some()).count();
@@ -414,12 +408,7 @@ fn session_config_counts_only_acp_permission_requests() {
     let path = common::opts(&dir).path;
     {
         let store = Store::open(common::opts(&dir)).unwrap();
-        for env in events {
-            let seq = env.seq;
-            store
-                .replay_fixture_event(env)
-                .unwrap_or_else(|e| panic!("seq {seq}: {e}"));
-        }
+        common::replay(&store, &fx.name, &events);
     }
     let projected = session_config_columns(&path);
     let row = projected.iter().find(|r| r.0 == session.as_str()).unwrap();
@@ -463,9 +452,7 @@ fn refusal_is_projected() {
     let fx = fixture_14();
     let dir = common::temp_dir();
     let store = Store::open(common::opts(&dir)).unwrap();
-    for env in fx.events.clone() {
-        store.replay_fixture_event(env).unwrap();
-    }
+    common::replay(&store, &fx.name, &fx.events);
     let db = common::opts(&dir).path;
     let some = |s: &str| Some(s.to_owned());
     let apr = |n: u32| format!("apr_01JDQ01400000000000000000{n}");
@@ -569,12 +556,7 @@ fn rebuild_ignores_later_verdict_and_checklist() {
 
     let dir = common::temp_dir();
     let store = Store::open(common::opts(&dir)).unwrap();
-    for env in events {
-        let seq = env.seq;
-        store
-            .replay_fixture_event(env)
-            .unwrap_or_else(|e| panic!("seq {seq}: {e}"));
-    }
+    common::replay(&store, "14, reviewed again", &events);
     let db = common::opts(&dir).path;
     let appended = dump_projections(&db);
     store.rebuild_projections().unwrap();

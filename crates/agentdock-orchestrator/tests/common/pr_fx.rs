@@ -29,8 +29,8 @@ use agentdock_orchestrator::{
 };
 use serde_json::{json, Value};
 
-use super::task_fx::{git_ok, Fx, Opts, LONG};
-use super::{append_to, fake_gh_bin, install_exe, task_change, ADAPTER};
+use super::task_fx::{add_worktree, git_ok, Fx, Opts, LONG};
+use super::{append_mixed, fake_gh_bin, install_exe, task_change, ADAPTER};
 
 /// `origin`'s repository.
 pub const REPO: &str = "o/r";
@@ -103,6 +103,16 @@ fn approvals(fx: &Fx) -> Arc<ApprovalService> {
     ))
 }
 
+fn move_event(from: TaskState, to: TaskState, trigger: TaskTrigger) -> (ActorKind, EventBody) {
+    let actor = match (from, to) {
+        (TaskState::Review, _) => ActorKind::User,
+        (_, TaskState::Ci) => ActorKind::Integration,
+        _ => ActorKind::Orchestrator,
+    };
+    let change = task_change(from, to, trigger);
+    (actor, EventBody::TaskStateChanged(change))
+}
+
 pub struct PrFx {
     pub fx: Fx,
     /// In `pr`, with no push and no pull request yet.
@@ -170,7 +180,7 @@ impl PrFx {
 
         let task = TaskId::generate();
         let plan = fx.mgr.plan(fx.src.to_str().unwrap(), &task).await.unwrap();
-        fx.mgr.create(&plan).await.unwrap();
+        add_worktree(&plan);
         let fx = PrFx {
             fx,
             task,
@@ -178,24 +188,24 @@ impl PrFx {
             approvals,
             gh_dir,
         };
-        fx.append(
-            ActorKind::User,
-            EventBody::TaskCreated(TaskCreatedPayload {
-                objective: "P8-4 publish gate".into(),
-                state: TaskState::Queued,
-                issue_url: None,
-                branch: Some(plan.branch),
-                worktree_path: Some(plan.path.to_string_lossy().into_owned()),
-                adapter_id: Some(AdapterId::parse(ADAPTER).unwrap()),
-                auto_resume_policy: AutoResumePolicy {
-                    on_quota_reset: false,
-                    on_rate_limit: false,
-                },
-            }),
-        );
+        let created = EventBody::TaskCreated(TaskCreatedPayload {
+            objective: "P8-4 publish gate".into(),
+            state: TaskState::Queued,
+            issue_url: None,
+            branch: Some(plan.branch),
+            worktree_path: Some(plan.path.to_string_lossy().into_owned()),
+            adapter_id: Some(AdapterId::parse(ADAPTER).unwrap()),
+            auto_resume_policy: AutoResumePolicy {
+                on_quota_reset: false,
+                on_rate_limit: false,
+            },
+        });
         use TaskState::{Preparing, Queued, Running};
-        fx.move_to(Queued, Preparing, TaskTrigger::Scheduled);
-        fx.move_to(Preparing, Running, TaskTrigger::SessionReady);
+        fx.append_all(vec![
+            (ActorKind::User, created),
+            move_event(Queued, Preparing, TaskTrigger::Scheduled),
+            move_event(Preparing, Running, TaskTrigger::SessionReady),
+        ]);
         fx.running_to_pr();
         fx
     }
@@ -209,50 +219,45 @@ impl PrFx {
     }
 
     pub fn append(&self, actor: ActorKind, body: EventBody) {
-        let (fx, task) = (&self.fx, &self.task);
-        append_to(&fx.store, &fx.project, task, None, actor, vec![body]).unwrap();
+        self.append_all(vec![(actor, body)]);
     }
 
     pub fn move_to(&self, from: TaskState, to: TaskState, trigger: TaskTrigger) {
-        let actor = match (from, to) {
-            (TaskState::Review, _) => ActorKind::User,
-            (_, TaskState::Ci) => ActorKind::Integration,
-            _ => ActorKind::Orchestrator,
-        };
-        self.append(
-            actor,
-            EventBody::TaskStateChanged(task_change(from, to, trigger)),
-        );
+        self.append_all(vec![move_event(from, to, trigger)]);
+    }
+
+    /// One transaction with `events` in order.
+    fn append_all(&self, events: Vec<(ActorKind, EventBody)>) {
+        let (fx, task) = (&self.fx, &self.task);
+        append_mixed(&fx.store, &fx.project, task, None, events).unwrap();
     }
 
     /// T13, one passed local check, T23, T28: a new PR round.
     pub fn running_to_pr(&self) {
         use TaskState::{Pr, Review, Running, Verifying};
-        self.move_to(Running, Verifying, TaskTrigger::ImplementationDone);
         let check_id = CheckId::generate();
-        self.append(
-            ActorKind::Orchestrator,
-            EventBody::CheckStarted(CheckStartedPayload {
-                check_id: check_id.clone(),
-                name: "unit".into(),
-                origin: CheckOrigin::Local,
-                command: Some(vec!["cargo".into(), "test".into()]),
-                cwd: Some(".".into()),
-                external_url: None,
-            }),
-        );
-        self.append(
-            ActorKind::Orchestrator,
-            EventBody::CheckFinished(CheckFinishedPayload {
-                check_id,
-                state: CheckFinishState::Passed,
-                exit_code: Some(0),
-                duration_ms: Some(10),
-                artifact: None,
-            }),
-        );
-        self.move_to(Verifying, Review, TaskTrigger::ChecksPassed);
-        self.move_to(Review, Pr, TaskTrigger::ReviewPassed);
+        let started = EventBody::CheckStarted(CheckStartedPayload {
+            check_id: check_id.clone(),
+            name: "unit".into(),
+            origin: CheckOrigin::Local,
+            command: Some(vec!["cargo".into(), "test".into()]),
+            cwd: Some(".".into()),
+            external_url: None,
+        });
+        let finished = EventBody::CheckFinished(CheckFinishedPayload {
+            check_id,
+            state: CheckFinishState::Passed,
+            exit_code: Some(0),
+            duration_ms: Some(10),
+            artifact: None,
+        });
+        self.append_all(vec![
+            move_event(Running, Verifying, TaskTrigger::ImplementationDone),
+            (ActorKind::Orchestrator, started),
+            (ActorKind::Orchestrator, finished),
+            move_event(Verifying, Review, TaskTrigger::ChecksPassed),
+            move_event(Review, Pr, TaskTrigger::ReviewPassed),
+        ]);
     }
 
     /// T38 by events alone, then a new PR round.

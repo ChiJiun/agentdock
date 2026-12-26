@@ -39,8 +39,10 @@ use agentdock_orchestrator::{
 use agentdock_policy::path_scope::WorkspaceScope;
 use agentdock_policy::{PolicyClass, PolicyFile, PolicyRule, RuleDecision};
 use agentdock_store::{Error as StoreError, OpenOptions, OperationRow, Store};
+use common::task_fx::add_worktree;
 use common::{
-    all_events, append_to, assert_replays, fake_gh_bin, install_exe, task_change, TempDir,
+    all_events, append_to, assert_replays, fake_gh_bin, install_exe, migrate_own_db, path_dirs,
+    seed_db, task_change, TempDir,
 };
 use serde_json::{json, Value};
 
@@ -127,10 +129,6 @@ fn isolate_git() {
     });
 }
 
-fn path_dirs() -> Vec<PathBuf> {
-    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect()
-}
-
 /// Plain git (not the wrapper under test).
 fn plain(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
@@ -205,6 +203,7 @@ impl Fx {
             &src,
             &["remote", "add", "origin", "https://github.com/o/r.git"],
         );
+        seed_db(&base.join("app data").join("事件 store.db"));
         let gh_exe = install_exe(&dir, &fake_gh_bin(), "gh");
         let mut fx = Fx::open(&base, TaskId::generate(), ProjectId::generate(), &gh_exe).await;
         fx.dir = Some(dir);
@@ -215,7 +214,7 @@ impl Fx {
 
     /// `self.task`, from its worktree to `pr`.
     async fn start_task(&mut self) {
-        self.mgr.create(&self.plan).await.unwrap();
+        add_worktree(&self.plan);
         self.append(
             ActorKind::User,
             EventBody::TaskCreated(TaskCreatedPayload {
@@ -2005,6 +2004,7 @@ async fn another_task_keeps_its_own_choice_of_base() {
 /// The decision is read from the store: a restart of the app changes nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn another_base_is_refused_after_a_restart() {
+    migrate_own_db();
     let (mut fx, _) = undecided("other-base-restart").await;
     let dir = fx.dir.take();
     let (base, task, project, gh_exe) = (
@@ -2082,6 +2082,7 @@ async fn crash_child() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn retry_after_crash_finds_pr() {
+    migrate_own_db();
     if std::env::var_os(CHILD_DIR).is_some() {
         return crash_child().await;
     }

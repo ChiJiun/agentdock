@@ -48,12 +48,7 @@ fn as_set(name: &str, items: &[AttentionItem]) -> HashSet<AttentionItem> {
 }
 
 fn replay(store: &Store, name: &str, events: &[EventEnvelope]) {
-    for env in events.iter().cloned() {
-        let seq = env.seq;
-        store
-            .replay_fixture_event(env)
-            .unwrap_or_else(|e| panic!("{name} seq {seq}: {e}"));
-    }
+    common::replay(store, name, events);
 }
 
 #[test]
