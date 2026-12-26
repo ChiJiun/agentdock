@@ -270,12 +270,13 @@ export function ApprovalCard({ approval, onResolve, onReveal, resolved, approveL
   const heading = approval.classified_kind === undefined
     ? tr('approval.kind.none') : tr(`approval.kind.${approval.classified_kind}`);
   const host = approval.source === 'host_policy';
-  // An agent title may be Chinese with full-width punctuation: only what runs is checked for look-alikes.
-  const title = singleLine(approval.title, host);
+  // An agent title is not checked for look-alikes. A host-policy card runs nothing: the PR title in it is a sentence, its other fields are identities.
+  const title = singleLine(approval.title, host && 'sentence');
+  const commandCheck = host ? 'target' : true;
   const review = approval.agent_review === undefined ? undefined : singleLine(approval.agent_review);
-  const command = approval.command === undefined ? undefined : shownParts(approval.command, t => visibleCommand(t));
+  const command = approval.command === undefined ? undefined : shownParts(approval.command, t => visibleCommand(t, commandCheck));
   const locations = approval.locations.map(l => shownParts(l, t => singleLine(t)));
-  const originalCommand = original?.command === undefined ? undefined : visibleCommand(original.command);
+  const originalCommand = original?.command === undefined ? undefined : visibleCommand(original.command, commandCheck);
   const reported = approval.reported_changes.map(c => ({ ...c, ...shownParts(c.path, t => singleLine(t)) }));
   const originalLocations = (original?.locations ?? []).map(l => singleLine(l));
   const originalReported = (original?.reported ?? []).map(l => singleLine(l));

@@ -182,14 +182,60 @@ const mark = (c: string) => `⟨U+${(c.codePointAt(0) ?? 0).toString(16).toUpper
 const looksAlike = (text: string) => text.normalize('NFKC') !== text;
 
 /**
+ * Chinese and Japanese punctuation that NFKC changes. Each reads as one of `,;:!?()` or `...`, which never
+ * warn, so none can fake a quote, an arrow or a path that ASCII could not. No character that starts a comment, a
+ * pipe, a redirection, a variable or a path (`＃｜＆＞＜＄～－／＼＝＠．`) belongs here. A combining character
+ * may draw a mark into another one.
+ */
+const SENTENCE_MARK = /[，；：！？（）…](?!\p{M})/gu;
+const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
+/**
+ * The `…` that `Creation::target` (publish_pr.rs, `CARD_TITLE_CHARS`) puts after the first 80 characters of a
+ * longer PR title. Counted from the start, so no quote or `…` in the title can pass for it.
+ */
+const CUT_TITLE = /^(create (?:draft )?PR "[^]{80})…(?=" )/u;
+
+/**
+ * {@link looksAlike} for text that never runs: in a sentence with Chinese or Japanese text its
+ * punctuation does not count, everything else does. `、` stands in for a mark, so its neighbours
+ * cannot compose.
+ */
+function sentenceLooksAlike(text: string): boolean {
+  const sentence = text.replace(CUT_TITLE, '$1');
+  return looksAlike(CJK.test(sentence) ? sentence.replace(SENTENCE_MARK, '、') : sentence);
+}
+
+/** The `description` member of the canonical JSON of a host-policy target. A quote inside a JSON string is escaped, so no value can contain this. */
+const TARGET_DESCRIPTION = /"description":"((?:[^"\\]|\\.)*)"/u;
+
+/**
+ * Which look-alikes {@link visibleCommand} reports: `true` all of them (what runs, and paths);
+ * `'sentence'` not the punctuation of a Chinese or Japanese sentence (AgentDock's description, which
+ * holds a PR title); `'target'` the same for the `description` of a host-policy target only, its
+ * identity fields as `true`; `false` none.
+ */
+export type LookAlikeCheck = boolean | 'sentence' | 'target';
+
+function hasLookAlike(text: string, check: LookAlikeCheck): boolean {
+  switch (check) {
+    case false: return false;
+    case true: return looksAlike(text);
+    case 'sentence': return sentenceLooksAlike(text);
+    case 'target': {
+      const description = TARGET_DESCRIPTION.exec(text)?.[1] ?? '';
+      return sentenceLooksAlike(description.replace(/\\(["\\])/g, '$1')) || looksAlike(text.replace(TARGET_DESCRIPTION, ''));
+    }
+  }
+}
+
+/**
  * The command box text (#149 review B2, Trojan Source): line breaks (`\n`, `\r\n`) and tabs stay;
  * every other {@link INVISIBLE} character becomes a visible `⟨U+XXXX⟩`, so nothing can hide in
  * what the box shows. `hidden` says whether any was replaced, the text holds right-to-left
- * characters or (unless `lookAlike` is false: an agent title in Chinese has full-width
- * punctuation) characters that NFKC changes. The card warns then.
+ * characters or look-alikes that `lookAlike` reports. The card warns then.
  */
-export function visibleCommand(text: string, lookAlike = true): { text: string; hidden: boolean } {
-  let hidden = RTL.test(text) || (lookAlike && looksAlike(text));
+export function visibleCommand(text: string, lookAlike: LookAlikeCheck = true): { text: string; hidden: boolean } {
+  let hidden = RTL.test(text) || hasLookAlike(text, lookAlike);
   const out = text.replace(INVISIBLE, c => {
     if (c === '\n' || c === '\t' || c === '\r\n') return c;
     hidden = true;
@@ -204,7 +250,7 @@ export function visibleCommand(text: string, lookAlike = true): { text: string; 
  * draw lines of its own on a card or hide anything. `hidden` as {@link visibleCommand}; line
  * breaks and tabs do not count.
  */
-export function singleLine(text: string, lookAlike = true): { text: string; hidden: boolean } {
+export function singleLine(text: string, lookAlike: LookAlikeCheck = true): { text: string; hidden: boolean } {
   return visibleCommand(text.replace(/\r\n|[\n\r\v\f\p{Zl}\p{Zp}]/gu, '⏎').replace(/\t/g, ' '), lookAlike);
 }
 

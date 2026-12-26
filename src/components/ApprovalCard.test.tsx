@@ -613,6 +613,53 @@ describe('ApprovalCard', () => {
     expect(zh['approval.commandHiddenChars']).toContain('位置');
   });
 
+  /** What `publish_pr.rs` records for a PR: the title quoted in the description, which is both the card's title and part of the target. */
+  const prCard = (title: string, over: { base?: string } = {}): ViewOverrides => {
+    const base = over.base ?? 'main';
+    const description = `create PR "${title}" agentdock/0001 → ${base} in owner/repo`;
+    return { source: 'host_policy', classified_kind: undefined, operation_kind: 'pr_create', title: description,
+      command: JSON.stringify({ base, description, ref: 'agentdock/0001' }) };
+  };
+
+  it('a_pr_card_with_a_chinese_title_does_not_warn', () => {
+    const warns = (over: ViewOverrides) => {
+      const page = mount(<ApprovalCard approval={view(over)} onResolve={vi.fn()}/>);
+      const shown = page.querySelector('.approval-hidden-chars') !== null;
+      act(() => root?.unmount());
+      container?.remove();
+      return shown;
+    };
+    for (const title of ['修正：parser（二），整理文件；補測試！', '修正核准卡的警告（Refs #51）', '發布：v0.1.0（Refs #51）', 'Fix the parser']) {
+      expect(warns(prCard(title)), title).toBe(false);
+    }
+    for (const title of ['修正 ＃ 之後', '修正：讀取／寫入', 'rm -rf a；b', '修正：ａ.ts', `修正：${String.fromCodePoint(0x200b)}文件`]) {
+      expect(warns(prCard(title)), title).toBe(true);
+    }
+    // The title is checked on its own, also when there is no target to show.
+    expect(warns({ ...prCard('修正 ＃ 之後'), command: undefined })).toBe(true);
+    expect(warns({ ...prCard('修正：文件'), command: undefined })).toBe(false);
+    // The base branch is an identity, not a sentence.
+    expect(warns(prCard('修正：文件', { base: '發布，一' }))).toBe(true);
+    // A command that runs and a path get no exemption, whatever stands next to the mark.
+    for (const over of [{ command: '刪除 * -Exclude 重要，資料' }, { command: 'rm -rf 暫存；說明 /home' }, { command: '{"description":"修正：文件"}' }, { locations: ['文件/說明（草稿）.md'] }]) {
+      expect(warns({ source: 'acp_permission', ...over }), JSON.stringify(over)).toBe(true);
+    }
+  });
+
+  it('the_original_of_a_pr_card_is_checked_like_its_target', async () => {
+    for (const [title, warned] of [['修正：文件', false], ['修正 ＃ 文件', true]] as const) {
+      const card = prCard(title);
+      const page = mount(<ApprovalCard approval={view({ ...card, title: 'create PR', command: '{}', command_redacted: true })} onResolve={vi.fn()}
+        onReveal={async () => ({ ok: true, value: { command: card.command as string, locations: [], reported: [] } })}/>);
+      await act(async () => { button(page, en['approval.reveal']).click(); });
+      await flush();
+      expect(page.querySelector('.approval-original-command')?.textContent).toBe(card.command);
+      expect(page.querySelector('.approval-hidden-chars') !== null, title).toBe(warned);
+      act(() => root?.unmount());
+      container?.remove();
+    }
+  });
+
   it('a_literal_marker_in_the_original_is_called_out', async () => {
     // #149 round 3 review: the agent can write `[REDACTED:…]` itself; only the original tells.
     // #149 round 4 review: a look-alike (Cyrillic А, full-width brackets, a zero-width space) is called out too.

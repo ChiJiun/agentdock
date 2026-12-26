@@ -125,6 +125,20 @@ Rules the card follows (#176 round 3 follow-up, `fix/approval-chip-followups`):
 
 - Hiding is read from both sides: `command_redacted` / `locations_redacted` (backend: reserved characters, a marker segment, or an applied rule other than the bound, `applied_hides`) OR any `redacted` segment whose rule is not `truncated`. Either needs a reveal before Approve. Cut is read the same way (`incomplete`, `command_truncated`, a `truncated` segment or the depth rule): only Deny.
 - The title is a string, not segments: a real marker in it is only text. The look-alike warning therefore speaks about the command and the locations.
+- Look-alike characters (`hasLookAlike` in `src/ipc/approvals.ts`; the hidden-characters warning): text that NFKC changes (full-width, half-width and compatibility characters) warns. Ordinary Chinese and Japanese punctuation is excepted only where nothing runs, so that a PR card with a Chinese title does not warn every time and the warning keeps its meaning:
+
+  | Text | Check |
+  | --- | --- |
+  | ACP command (bare or JSON), its original, every location and reported path | everything NFKC changes; no exception |
+  | host-policy target (`command` of the card) and its original | the value of `description` as a sentence; every other field (`ref`, `base`, `remote`, `path`, …) without exception, so a branch `發布，一` warns |
+  | host-policy title (the same description) | as a sentence |
+  | ACP title (the agent's own description) | no look-alike check; invisible, bidi and right-to-left characters only |
+
+  In a sentence with at least one Han, Hiragana or Katakana character, `，；：！？（）…` are accepted wherever they stand (`修正（parser）：fix（Refs #51）`). A sentence without one is checked like everything else (`a；b`, `https：//`), except for the `…` that AgentDock puts after the first 80 characters of a longer PR title (`Creation::target` in `publish_pr.rs`): it is found by counting from `create PR "` / `create draft PR "`, so a `…` or a quote the title holds cannot pass for it. A mark followed by a combining character warns, and `＃｜＆＞＜＄～－／＼＝＠．`, full-width quotes, brackets, letters and digits warn everywhere.
+
+  Why this gives a PR title nothing to deceive with: it never runs, and each accepted mark reads as `,;:!?()` or `...`, which never warned. None of them reads as the closing quote, the arrow or the `/` of a repository. The real branch, base and repository in the description are ASCII only, and `ref` and `base` are checked without exception. Not covered, before or after: the quotes in a title are not escaped in the title line, so plain ASCII (`x" a → main in other/repo`) can imitate the rest of the description; the real rest always follows it.
+
+  Why no exception for what runs, not even between two CJK characters: `Remove-Item * -Exclude 重要，資料` excludes one name, not two, and `rm -rf 暫存；說明 /home` deletes `/home`. The cost: an agent command or file edit with Chinese punctuation (a commit message, a document) still warns.
 - The card takes over the copy event (a document-level capture listener, because the event is dispatched where the selection starts, which may be outside the card): a selection that touches a box holding a marker is written only when it lies inside that one box, with `[hidden: <rule>]` / `[cut: …]` for each marker (never the chip label); any other selection that touches such a box, from a title, a warning or Ctrl+A, copies nothing (an empty clipboard). The card says a copy is not what runs.
 
 ## 5. Implementation steps
