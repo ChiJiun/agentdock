@@ -21,7 +21,7 @@ AgentDock `v0.1.0-alpha` is an early alpha. This list is meant to be honest, not
 ## Git and workflow
 
 - No merge from the app, no force push, and no deletion of branches or worktrees from the app (one exception: a branch AgentDock has just created for a task whose worktree could not be created, before any commit). Merging and deployment stay manual and need your own authorization.
-- **The pull request and CI flow has never been walked through on a real GitHub repository** (it is in the app from the first build after `v0.1.0-alpha.1` that includes it, planned as `v0.1.0-alpha.2`). Its automated tests use a fake GitHub CLI. It needs an `origin` on github.com, a signed-in `gh`, and git credentials that work without a prompt.
+- **The pull request and CI flow has never been walked through on a real GitHub repository** (it is in the app from `v0.1.0-alpha.2` on). Its automated tests use a fake GitHub CLI. It needs an `origin` on github.com, a signed-in `gh`, and git credentials that work without a prompt.
 - After "Proceed to PR", AgentDock cannot send the task back to the agent until it waits for CI. In the "Pull request" state you can cancel the task, or, after a push or a pull request creation that failed, give up and retry it.
 - A repository without CI cannot complete a task through the pull request: a task that waits for CI can only be sent back or cancelled (or paused). After a send-back, once it has passed checks and review again, "Complete without PR" works.
 - "Accept" needs every recorded CI check to be successful. A cancelled check does not send the task back by itself. A draft pull request is not tracked until it is marked ready on GitHub. AgentDock never merges the pull request and does not open it in a browser; it offers "Copy link".

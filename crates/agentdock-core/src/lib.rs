@@ -46,6 +46,6 @@ mod tests {
 
     #[test]
     fn crate_version_matches_workspace() {
-        assert_eq!(crate_version(), "0.1.0-alpha.1");
+        assert_eq!(crate_version(), "0.1.0-alpha.2");
     }
 }
