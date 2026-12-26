@@ -283,7 +283,7 @@ fn cut_absolute_paths(text: &str) -> String {
             continue;
         }
         let end = match quote {
-            Some(q) => rest.find(q),
+            Some(q) => closing_quote(rest, q),
             None => {
                 let hard = [": ", "; "].iter().filter_map(|stop| rest.find(stop)).min();
                 let text = &rest[..hard.unwrap_or(rest.len())];
@@ -295,15 +295,34 @@ fn cut_absolute_paths(text: &str) -> String {
         }
         .unwrap_or(rest.len());
         let path = rest[..end].replace('\\', "/");
-        let keep = path
-            .rfind("/.git/")
-            .or_else(|| path.trim_end_matches('/').rfind('/'))
-            .map_or(0, |i| i + 1);
         out.push_str("…/");
-        out.push_str(&path[keep..]);
+        match path.rfind("/.git/") {
+            // Another path can follow. The kept text has no `/.git/`, so this is one level deep.
+            Some(i) => out.push_str(&cut_absolute_paths(&path[i + 1..])),
+            None => {
+                let keep = path.trim_end_matches('/').rfind('/').map_or(0, |i| i + 1);
+                out.push_str(&path[keep..]);
+            }
+        }
         rest = &rest[end..];
     }
     out
+}
+
+/// The end of a quoted path: the last closing quote before the next quoted word. A folder name can
+/// hold the quote character too (`'D:/O'Brien/a.txt'`).
+fn closing_quote(text: &str, quote: char) -> Option<usize> {
+    let mut end = None;
+    for (i, _) in text.match_indices(quote) {
+        let opens = text[..i].ends_with(|c: char| c.is_whitespace() || matches!(c, '(' | '='));
+        if opens && end.is_some() {
+            break;
+        }
+        if !text[i + quote.len_utf8()..].starts_with(char::is_alphanumeric) {
+            end = Some(i);
+        }
+    }
+    end
 }
 
 fn starts_absolute(text: &str) -> bool {
@@ -591,6 +610,51 @@ mod tests {
             (
                 "error: /srv/some one/x: see a/b; /srv/some one/y; see c/d",
                 "error: …/x: see a/b; …/y; see c/d",
+            ),
+            (
+                "error: /srv/some one/x: see a/b, /srv/some one/y",
+                "error: …/x: see a/b, …/y",
+            ),
+            (
+                "fatal: Unable to create 'D:/O'Brien/repo/.git/index.lock': File exists.",
+                "fatal: Unable to create '…/.git/index.lock': File exists.",
+            ),
+            (
+                "cannot open '/srv/the Does' files/repo/a.txt'",
+                "cannot open '…/a.txt'",
+            ),
+            (
+                "cannot rename '/srv/O'Brien/a/x' to '/srv/O'Brien/b/y': can't see 'src/a.rs'",
+                "cannot rename '…/x' to '…/y': can't see 'src/a.rs'",
+            ),
+            (
+                "dubious ownership at 'D:/O'Brien/repo'\n'D:/O'Brien/repo' is owned by:\n\t'S-1/5'",
+                "dubious ownership at '…/repo'\n'…/repo' is owned by:\n\t'S-1/5'",
+            ),
+            (
+                "cannot open 'D:/Work 'old/repo/a.txt': see c/d",
+                "cannot open '…/a.txt': see c/d",
+            ),
+            (
+                "cannot link /srv/some one/.git/x to /srv/some one/y",
+                "cannot link …/.git/x to …/y",
+            ),
+            ("cannot open 'D:/O'Brien/repo/a", "cannot open '…/a"),
+            (
+                "detected dubious ownership in repository at 'D:/'",
+                "detected dubious ownership in repository at '…/D:/'",
+            ),
+            ("cannot open D:/", "cannot open …/D:/"),
+            ("cannot open D:\\", "cannot open …/D:/"),
+            (
+                "cannot open D:/: Permission denied",
+                "cannot open …/D:/: Permission denied",
+            ),
+            ("see //: x", "see …///: x"),
+            ("see \\\\", "see …///"),
+            (
+                "cannot link /srv/some one/.git/x to D:/",
+                "cannot link …/.git/x to …/D:/",
             ),
             (
                 "see ~/repo, https://example.invalid/a/b and src/a.rs / b",

@@ -1516,6 +1516,73 @@ async fn stop_ends_the_running_turn_and_the_prompt_behind_it() {
     fx.finish(&task).await;
 }
 
+/// The user's prompt waits at the lookup; before the withdrawal its turn starts and the repair
+/// prompt waits behind it. Withdrawing that one does not stand for ending the turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_reaches_a_turn_that_starts_after_the_lookup_with_a_prompt_behind_it() {
+    type Late = (TaskService, TaskId, SessionId, PathBuf, PathBuf);
+    let late: Arc<OnceLock<Late>> = Arc::default();
+    let (handed, repair) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let hooks = TaskTestHooks {
+        ensure_ended: Some({
+            let (late, handed, repair) = (late.clone(), handed.clone(), repair.clone());
+            Arc::new(move || {
+                let (late, handed, repair) = (late.clone(), handed.clone(), repair.clone());
+                Box::pin(async move {
+                    let (svc, task, ..) = late.get().unwrap();
+                    svc.prompt(task, "TICKS: 6000 100").await.unwrap();
+                    handed.notify_one();
+                    repair.notified().await;
+                })
+            })
+        }),
+        stop_turn_after_lookup: Some({
+            let late = late.clone();
+            Arc::new(move || {
+                let (late, repair) = (late.clone(), repair.clone());
+                Box::pin(async move {
+                    let (svc, _, session, hold, record) = late.get().unwrap();
+                    let deadline = Instant::now() + LONG;
+                    let started = || count(&received(record), "session/prompt") == 3;
+                    assert!(svc.prompt_waiting(session) && !started());
+                    std::fs::write(hold, "").unwrap();
+                    while !started() || svc.prompt_waiting(session) {
+                        assert!(Instant::now() < deadline, "the user's turn never started");
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    repair.notify_one();
+                    while !svc.prompt_waiting(session) {
+                        assert!(Instant::now() < deadline, "the repair prompt never came");
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+            })
+        }),
+        ..TaskTestHooks::default()
+    };
+    let fx = Fx::new("agy-stop-behind", hooks).await;
+    fx.write_failing_check();
+    let (task, hold) = fx.away_between_turns().await;
+    let session = fx.store.sessions_of(&task).unwrap()[0].id.clone();
+    let _ = late.set((
+        fx.svc.clone(),
+        task.clone(),
+        session.clone(),
+        hold,
+        fx.record.clone(),
+    ));
+    fx.svc.implementation_done(&task, None).await.unwrap();
+    reached(&handed).await;
+    assert!(fx.sessions_idle(&task));
+    fx.svc.stop_turn(&task).await.unwrap();
+    assert!(!fx.svc.prompt_waiting(&session));
+    fx.wait_stopped(&task).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(fx.prompts(&task), ["orchestrator", "user", "user"]);
+    assert_eq!(count(&received(&fx.record), "session/cancel"), 1);
+    fx.finish(&task).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_second_prompt_is_refused_when_the_first_starts_between_the_reads() {
     let (fx, task, armed) =
