@@ -1,6 +1,6 @@
 # P4-4: Approval UI (approval card, sticky banner, no shortcuts, post-restart display)
 
-> **繁中摘要**：前端顯示 P4-3 的 pending approval：`ApprovalCard` 顯示操作類別、**完整指令**（換行不截斷）、範圍與規則、是否只限使用者核准；只有「核准一次」與「拒絕」兩個按鈕；**沒有任何鍵盤快捷鍵**能核准或拒絕，inbox 列也不能核准；卡片捲出畫面時顯示 sticky banner，「顯示」把焦點移到卡片標題而非按鈕；agent 文字一律用文字節點呈現（不用 `dangerouslySetInnerHTML`）。送出時帶 fingerprint，後端回錯誤時顯示訊息並重新載入。重啟後依契約沒有 pending 卡片（與 UX-62 衝突，已列待擁有者決定）。模型等級：一般模型可。
+> **繁中摘要**：前端顯示 P4-3 的 pending approval：`ApprovalCard` 顯示操作類別、**完整指令**（換行不截斷）、範圍與規則、是否只限使用者核准；只有「核准一次」與「拒絕」兩個按鈕；**沒有任何鍵盤快捷鍵**能核准或拒絕，inbox 列也不能核准；有未決定的卡片或錯誤訊息時，整區固定在主欄可視範圍底部（最高 55vh，超過時在區內捲動），卡片一有增減，「核准一次」就停用 500 ms 防誤按（「拒絕」不延遲），只保留最近一次結果；卡片捲出畫面時顯示 sticky banner，「顯示」把焦點移到卡片標題而非按鈕；agent 文字一律用文字節點呈現（不用 `dangerouslySetInnerHTML`）。送出時帶 fingerprint，後端回錯誤時顯示訊息並重新載入。重啟後依契約沒有 pending 卡片（與 UX-62 衝突，已列待擁有者決定）。模型等級：一般模型可。
 
 Issues: #8, #9 | Gate (#51): G5 (user confirmation before PR), G7 | Model tier: **standard model is enough**
 
@@ -11,6 +11,7 @@ Goal: the frontend shows P4-3's pending approvals and lets the user approve or d
 - `ApprovalCard`: shows the operation class, the **full command** (wrapped, never truncated), the effect, the scope (`once`) and the rule (policy rule id or "needs your decision"), and whether only the user may approve. The only buttons are "Approve once" and "Deny" (UX-60). Keep the button row a separate element of the card (one place to swap): P4-5a replaces it for ACP requests with one button per agent option (`ApprovalOptions`) and adds the question variant; host-policy approvals keep these two buttons.
 - No keyboard shortcut approves or denies (UX-61); inbox rows cannot approve (F2 Rules). Buttons may be focused with Tab and triggered with Enter/Space (normal button behavior, not a shortcut).
 - When the card scrolls off screen, show a sticky banner; "Show" moves focus to the card **heading**, not the approve button (UX-54).
+- On the desktop main pane a pending card stays in view without scrolling the page, a misclick cannot approve the card that just moved under the pointer, and only the newest result is kept (§14).
 - A new approval is announced with `aria-live="assertive"`; only approvals use assertive (UX-52).
 - After a decision, the card collapses to a one-line result: "You denied — the command did not run" / "You approved once" / "Expired — treated as denied" / "Withdrawn because of cancel" / "Invalidated because AgentDock restarted". Choose the line from the resolution, not from `state` alone: `answered` ("You answered — not a permission") is already a schema state when P4-4 starts (P2-8b comes before P4-3a, a prerequisite), so P4-4 has its line too, and P4-5a adds the `refusal` marker on a `cancelled` resolution; `refusal: denied` reads "You denied — the command did not run" (or the policy line when a rule decided) and `refusal: expired` reads "Expired — treated as denied", never "Withdrawn because of cancel". Keep the mapping in one function so P4-5a extends it in one place.
 - Send `operation_fingerprint` with the decision; on backend `FingerprintMismatch` / `NotPending` / `Expired`, show the matching message and reload the list.
@@ -219,3 +220,15 @@ Standard model is enough.
 - The copy of a box with a marker differs from what runs by design (placeholders); text with invisible characters is copied as the box shows it (`⟨U+XXXX⟩`), which also differs from what runs, and the hidden-characters warning says so.
 - The title has no segments: a real redaction marker in a title is plain text. Making it segments would change `PendingApproval.title` and the stored fingerprint input.
 - Plain text of the original input reaches the frontend over IPC (`approval_reveal`, and a reserved or unredacted part of the command): the redaction is a display rule of the card, not a boundary of the IPC channel. The frontend keeps the original in component state only.
+
+## 14. Where the cards stay and when Approve waits (alpha.2 walkthrough follow-up)
+
+Found with the real app: the cards sit under the transcript and the PR panel, below the visible part of the pane, and `.approval-banner` could not help because its sticky range is the dock itself.
+
+- **Pinned** (`src/styles.css`, `.approval-dock:has(...)`): while the dock holds a card that is not decided or an error message (`.approval-notice`), it is `position: sticky` at the bottom of `.session-content`; scrolled to the end, it is back in its place above the composer and covers nothing of it. `bottom: -25px` cancels the bottom padding of `.session-content` (sticky keeps the padding free, which would leave a gap): change both together. With only a result line, or nothing, it is not pinned.
+- **At most 55vh**, then it scrolls inside, so a long command, its warnings and the buttons are all reachable. The buttons are not pinned on their own: approving a long card takes a look at its end. The banner now works for a card scrolled out inside the dock.
+- **Nothing moves by itself**: no focus change, no automatic scrolling, no keyboard shortcut. The assertive announcement (UX-52) is unchanged.
+- **Approve waits 500 ms** (`APPROVE_DELAY_MS` in `ApprovalDock.tsx`, `approveDelayMs` of `ApprovalsView`) each time the set of pending cards changes: a new card, or the next card after a decision. The dock grows upwards, so a new last card lands exactly where the previous card's buttons were, and the fingerprint does not help because it is the one of the card that was hit. The wait is bound to the list, not to the mounting of one card, and covers every card. Meanwhile the button is `aria-disabled` and ignores the click; it is not `disabled`, which would drop the keyboard focus. **Deny never waits.** This is against a misclick only: whether an approval is allowed stays the backend's decision.
+- **One result line**: only the newest decision is shown; the earlier ones are in the event log. `ApprovalsView` still remembers every decided id, so a list read before the decision does not bring a card back.
+
+Tests: `src/components/ApprovalDock.test.tsx`. jsdom has no layout, so they check the rule's condition against the DOM, not the position; the position has to be looked at in a browser engine or the app when this CSS changes.

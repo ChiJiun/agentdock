@@ -77,7 +77,7 @@ Several scenarios are adapted from review rounds of an earlier experiment (ChiJi
 | UX-51 | While the user is at the bottom, new events auto-follow; when scrolled up, the view stays put and a “N new below · Jump to latest” pill appears. | D (auto-follow V; pill logic present) |
 | UX-52 | Streaming text is not announced token by token (`role="log"`, `aria-live="off"`); turn completions and background completions are announced politely; approvals assertively. | D (approval announcement S) |
 | UX-53 | Tool events are collapsed by default and expandable by keyboard. | D |
-| UX-54 | A pending approval/question that is scrolled out of view shows a sticky banner; “Show” scrolls to and focuses the card, not its Approve button. The banner may truncate (full text as tooltip); the full command appears only in the card. | V |
+| UX-54 | A pending approval/question that is scrolled out of view shows a sticky banner; “Show” scrolls to and focuses the card, not its Approve button. The banner may truncate (full text as tooltip); the full command appears only in the card. In the app, pending cards are also pinned to the bottom of the main pane ([P4-4 §14](../tasks/P4-4-approval-ui.md)). | V |
 | UX-55 | ≥ 400 events render without layout breakage in the prototype; the app virtualises and stays responsive at 10,000 events (input lag < 100 ms). | V (≈410 events) / S (10k) |
 | UX-56 | Composer: Enter sends/steers, Shift+Enter newline; Tab (or →) inserts the ghost suggestion only when the composer is empty and the ghost is shown, otherwise Tab moves focus and → moves the caret; Esc hides the ghost. | V |
 | UX-59 | While running, the next Tab stop after the composer is Steer, then Stop; no key combination from the composer reaches Stop first. | V |
