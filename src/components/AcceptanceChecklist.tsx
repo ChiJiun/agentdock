@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
 import { acceptanceConfirm, acceptanceDefine, acceptanceReset, type Checklist, type ChecklistItem } from '../ipc/acceptance';
@@ -17,6 +17,8 @@ export interface AcceptanceChecklistProps {
   configuredChecks?: readonly string[];
   /** Called after a change was recorded, so the parent re-reads the task. */
   onChanged?: () => void;
+  /** True while the "Mark verified" dialog is open: it covers the page. */
+  onConfirmingChange?: (open: boolean) => void;
 }
 
 /** Every status has a text (a new schema status fails `npm run typecheck` until it has one). */
@@ -37,7 +39,7 @@ function errorMessage(err: unknown): string {
  * `claimed` reads "not verified". Items are marked verified one at a time through a dialog that
  * shows the item; there is no "verify all" and no keyboard shortcut.
  */
-export function AcceptanceChecklist({ taskId, checklist, canDefine, taskState, configuredChecks, onChanged }: AcceptanceChecklistProps) {
+export function AcceptanceChecklist({ taskId, checklist, canDefine, taskState, configuredChecks, onChanged, onConfirmingChange }: AcceptanceChecklistProps) {
   const tr = useT();
   const [shown, setShown] = useState<Checklist | undefined>(checklist);
   const [confirming, setConfirming] = useState<ChecklistItem | undefined>();
@@ -52,6 +54,12 @@ export function AcceptanceChecklist({ taskId, checklist, canDefine, taskState, c
     };
   }, []);
   useEffect(() => setShown(checklist), [checklist]);
+  const dialogOpen = confirming !== undefined;
+  useLayoutEffect(() => {
+    if (!dialogOpen) return;
+    onConfirmingChange?.(true);
+    return () => onConfirmingChange?.(false);
+  }, [dialogOpen, onConfirmingChange]);
 
   const run = async (job: () => Promise<void>) => {
     setNotice(undefined);

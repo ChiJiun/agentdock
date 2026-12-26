@@ -10,6 +10,7 @@ let active = 0;
 let dialogs = 0;
 const listeners = new Set<() => void>();
 const notify = () => listeners.forEach(listener => listener());
+const subscribe = (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; };
 
 /** Marks one request as running; the returned release is idempotent. */
 export function beginUpdateInstall(): () => void {
@@ -28,14 +29,20 @@ export function beginUpdateInstall(): () => void {
 export function registerUpdateDialog(): () => void {
   let held = true;
   dialogs += 1;
-  return () => { if (held) { held = false; dialogs -= 1; } };
+  notify();
+  return () => {
+    if (!held) return;
+    held = false;
+    dialogs -= 1;
+    notify();
+  };
 }
 
+/** For a callback that must know it at the moment of the click; a render uses `useUpdateDialogOpen`. */
 export function isUpdateDialogOpen(): boolean { return dialogs > 0; }
 
+export function useUpdateDialogOpen(): boolean { return useSyncExternalStore(subscribe, isUpdateDialogOpen); }
+
 export function useUpdateInstalling(): boolean {
-  return useSyncExternalStore(
-    listener => { listeners.add(listener); return () => { listeners.delete(listener); }; },
-    () => active > 0,
-  );
+  return useSyncExternalStore(subscribe, () => active > 0);
 }

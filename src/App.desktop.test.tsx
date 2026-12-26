@@ -36,10 +36,17 @@ vi.mock('./components/ChecksPanel', async importOriginal => ({
     return { checks: checksStub.checks, loaded: checksStub.loaded };
   },
 }));
-vi.mock('./components/AcceptanceChecklist', () => ({
-  AcceptanceChecklist: ({ taskId, canDefine, taskState, checklist, configuredChecks }: { taskId: string; canDefine: boolean; taskState?: string; checklist?: { items: unknown[] }; configuredChecks?: unknown }) =>
-    <div data-testid="acceptance" data-task={taskId} data-can-define={String(canDefine)} data-task-state={String(taskState)} data-items={checklist?.items.length ?? 'none'} data-configured={String(configuredChecks)}/>,
-}));
+const acceptanceStub = vi.hoisted(() => ({ on: true }));
+vi.mock('./components/AcceptanceChecklist', async importOriginal => {
+  const actual = await importOriginal<typeof import('./components/AcceptanceChecklist')>();
+  return {
+    AcceptanceChecklist: (props: Parameters<typeof actual.AcceptanceChecklist>[0]) => {
+      if (!acceptanceStub.on) return <actual.AcceptanceChecklist {...props}/>;
+      const { taskId, canDefine, taskState, checklist, configuredChecks } = props;
+      return <div data-testid="acceptance" data-task={taskId} data-can-define={String(canDefine)} data-task-state={String(taskState)} data-items={checklist?.items.length ?? 'none'} data-configured={String(configuredChecks)}/>;
+    },
+  };
+});
 const stub = vi.hoisted(() => ({ on: false, props: [] as { onCreated: (id: string, projectId: string, adapterId: string) => void; onCancel?: () => void; onBusyChange?: (busy: boolean) => void }[] }));
 vi.mock('./components/CreateTaskForm', async importOriginal => {
   const actual = await importOriginal<typeof import('./components/CreateTaskForm')>();
@@ -1924,7 +1931,7 @@ describe('inbox (P8-2)', () => {
       return base(c, a);
     });
   });
-  afterEach(() => { hasFocus.mockRestore(); commitStub.on = false; });
+  afterEach(() => { hasFocus.mockRestore(); commitStub.on = false; acceptanceStub.on = true; });
 
   it('shows the backend items on the bell and in the inbox, and follows a store change', async () => {
     attention = [
@@ -2116,8 +2123,49 @@ describe('inbox (P8-2)', () => {
       await changed();
       expect(acks(), opener).toHaveLength(n);
       await close();
-      await act(async () => { window.dispatchEvent(new Event('focus')); });
       await flush();
+      expect(q(page, dialog), opener).toBeNull();
+      expect(acks(), opener).toHaveLength(n + 1);
+      attention = [];
+      await changed();
+    }
+  });
+
+  it('a result behind the workspace trust, acceptance or remove project dialog is acknowledged only once nothing covers it', async () => {
+    acceptanceStub.on = false;
+    data.tasks = data.tasks.map(t => t.task_id !== 't1' ? t : {
+      ...t, state: 'interrupted', interruption: { reason: 'workspace_trust_required', phase: 'running' },
+      acceptance: { version: 1, items: [{ item_id: 'i1', description: 'Works', verification: { kind: 'manual' }, status: 'claimed' }] },
+    });
+    sessionsOf.t1 = [ended(REVIEWER, 'review')];
+    const base = tauri.invoke.getMockImplementation()!;
+    tauri.invoke.mockImplementation(async (c: string, a?: Record<string, unknown>) => c === 'workspace_trust_status'
+      ? { status: 'needs_confirmation', reason: 'first_use', detected: [], shown_digest: 'd1', rules_version: '1', scanned_worktree: true } : base(c, a));
+    const page = await render();
+    await click(sidebarTask(page, 'Fix login'));
+    await click(button(page, 'Acceptance'));
+    expect(page.textContent).toContain(`reply in ${REVIEWER}`);
+    const press = (dialog: string, name: string) => click(button(q(page, dialog)!, name));
+    const TRUST = '[aria-labelledby="workspace-trust-title"]';
+    const CONFIRM = '[aria-labelledby="acceptance-confirm-title"]';
+    const REMOVE = '[aria-labelledby="project-remove-title"]';
+    const dialogs: Array<[string, string, () => Promise<void>]> = [
+      ['Review workspace trust', TRUST, () => press(TRUST, 'Not now')],
+      ['Mark verified', CONFIRM, () => press(CONFIRM, 'Cancel')],
+      ['Remove', REMOVE, async () => {
+        await press(REMOVE, 'Cancel');
+        expect(acks(), 'the settings still cover it').toHaveLength(2);
+        await click(button(page, 'Close settings'));
+      }],
+    ];
+    for (const [n, [opener, dialog, close]] of dialogs.entries()) {
+      if (opener === 'Remove') await click(button(page, 'Manage projects'));
+      await click(button(page, opener));
+      expect(q(page, dialog), opener).not.toBeNull();
+      attention = [childResult];
+      await changed();
+      expect(acks(), opener).toHaveLength(n);
+      await close();
       expect(q(page, dialog), opener).toBeNull();
       expect(acks(), opener).toHaveLength(n + 1);
       attention = [];
@@ -2171,6 +2219,19 @@ describe('inbox (P8-2)', () => {
     expect(acks()).toEqual([]);
     await click(q(page, `[data-session-id="${REVIEWER}"]`));
     expect(acks()).toEqual([{ target: 'session', session_id: REVIEWER }]);
+  });
+
+  it('a sub-task opened from the inbox is not opened again when the user comes back to its task', async () => {
+    attention = [childResult];
+    const page = await render();
+    const tab = () => q(page, '.session-tabs [aria-selected="true"]')!.dataset.sessionId;
+    await click(bell(page));
+    await click(rowOf(page, 'A sub-task has a new result'));
+    expect(tab()).toBe(REVIEWER);
+    await click(sidebarTask(page, 'Broke'));
+    expect(tab()).toBe('ses_t5');
+    await click(sidebarTask(page, 'Fix login'));
+    expect(tab()).toBe('ses_live');
   });
 
   it('a sub-task row, and every tab change after it, leaves one conversation on screen: the selected session\'s', async () => {
