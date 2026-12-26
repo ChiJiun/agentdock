@@ -18,7 +18,7 @@ import { notePrTasks, showsPrPanel, type PrWorks } from './components/prWorks';
 import { SettingsView } from './components/SettingsView';
 import { StartupGate } from './components/StartupBanner';
 import { UpdateBanner } from './components/UpdateBanner';
-import { isUpdateDialogOpen } from './hooks/useUpdateInstalling';
+import { isUpdateDialogOpen, useUpdateDialogOpen } from './hooks/useUpdateInstalling';
 import { TASK_STATE_KEYS, TaskSidebar } from './components/TaskSidebar';
 import { TaskActions } from './components/TaskActions';
 import { TaskDoneActions } from './components/TaskDoneActions';
@@ -58,7 +58,7 @@ function storeAdapter(id: string): void {
 type InspectorTab = 'changes' | 'checks' | 'acceptance' | 'findings';
 const TAB_ORDER: InspectorTab[] = ['changes', 'checks', 'acceptance', 'findings'];
 
-function DesktopInspector({ task, commitEpoch, findingsAsk, reviewDrafts, onClose, onChanged, onOpenChecksSettings }: { task: TaskView; commitEpoch: number; findingsAsk: number; reviewDrafts: ReviewDrafts; onClose: () => void; onChanged: () => void; onOpenChecksSettings: () => void }) {
+function DesktopInspector({ task, commitEpoch, findingsAsk, reviewDrafts, onClose, onChanged, onConfirmingChange, onOpenChecksSettings }: { task: TaskView; commitEpoch: number; findingsAsk: number; reviewDrafts: ReviewDrafts; onClose: () => void; onChanged: () => void; onConfirmingChange: (open: boolean) => void; onOpenChecksSettings: () => void }) {
   const tr = useT();
   const inReview = task.state === 'review';
   const [tab, setTab] = useState<InspectorTab>(inReview ? 'findings' : 'changes');
@@ -108,6 +108,7 @@ function DesktopInspector({ task, commitEpoch, findingsAsk, reviewDrafts, onClos
         canDefine={DEFINABLE.includes(task.state)}
         taskState={task.state}
         onChanged={onChanged}
+        onConfirmingChange={onConfirmingChange}
       />}
       {tab === 'findings' && <FindingsPanel task={task} drafts={reviewDrafts} onChanged={onChanged}/>}
     </div>
@@ -154,6 +155,10 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   const [settingsOpen, setSettingsOpen] = useState<{ section?: string; projectId?: string } | null>(null);
   /** The tier dialog the sidebar opens (`useTierUpgrade`); the sidebar owns it, the shell only knows that it is open. */
   const [reviewingTier, setReviewingTier] = useState(false);
+  /** These two dialogs belong to their components as well. */
+  const [reviewingTrust, setReviewingTrust] = useState(false);
+  const [confirmingAcceptance, setConfirmingAcceptance] = useState(false);
+  const updateDialogOpen = useUpdateDialogOpen();
   const [envOpen, setEnvOpen] = useState(false);
   const [languageOpen, setLanguageOpen] = useState(false);
   const [monitorOpen, setMonitorOpen] = useState(false);
@@ -234,7 +239,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   const inboxCounts = rows && rowCounts(rows);
   useAcknowledgeOpened({
     inbox, task, shown,
-    covered: settingsOpen !== null || creatingTask !== null || addingProject || commit !== null || reviewingTier || isUpdateDialogOpen(),
+    covered: settingsOpen !== null || creatingTask !== null || addingProject || commit !== null || reviewingTier || reviewingTrust || confirmingAcceptance || updateDialogOpen,
   });
   const openFromInbox = ({ item, task: chosen }: InboxRow) => {
     setMonitorOpen(false);
@@ -394,7 +399,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
         <Fragment key={task.task_id}>
           <TaskActions task={task} onChanged={refetch}/>
           <FailedTaskNotice task={task} onOpenSettings={section => openSettings(section, task.project_id)}/>
-          <InterruptedTaskNotice task={task} onChanged={refetch} onOpenSettings={section => openSettings(section, task.project_id)}/>
+          <InterruptedTaskNotice task={task} onChanged={refetch} onOpenSettings={section => openSettings(section, task.project_id)} onTrustDialogChange={setReviewingTrust}/>
           <TaskDoneActions task={task} onChanged={refetch} onNeedCommit={openCommit} isSelected={id => id === selectedTaskId.current}/>
           {showsPrPanel(prWorks.current, task) && <PrPhasePanel task={task} works={prWorks.current} onChanged={refetch}/>}
           <TaskSessionPane task={task} report={env.report} onChanged={refetch} open={opened} onEmpty={empty => setShown(empty ? { taskId: task.task_id, sessionId: null, ended: false } : null)}
@@ -414,7 +419,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
         </> : <p>{tr(loaded ? 'tasks.shell.noTask' : 'tasks.shell.loading')}</p>}
       </section>}
     </main>
-    {showInspector && task !== null && <DesktopInspector task={task} commitEpoch={commitEpoch} findingsAsk={findingsAsk} reviewDrafts={reviewDrafts.current} onClose={() => setShowInspector(false)} onChanged={refetch} onOpenChecksSettings={() => openSettings('checks', task.project_id)}/>}
+    {showInspector && task !== null && <DesktopInspector task={task} commitEpoch={commitEpoch} findingsAsk={findingsAsk} reviewDrafts={reviewDrafts.current} onClose={() => setShowInspector(false)} onChanged={refetch} onConfirmingChange={setConfirmingAcceptance} onOpenChecksSettings={() => openSettings('checks', task.project_id)}/>}
     {settingsOpen !== null && <SettingsView initialSection={settingsOpen.section} initialProjectId={settingsOpen.projectId} onClose={closeSettings} onProjectsChanged={refetch}/>}
     {creatingTask !== null && <CreateTaskForm
       projects={projects}

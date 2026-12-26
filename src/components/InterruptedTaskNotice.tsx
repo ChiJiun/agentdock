@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
 import type { InterruptionReason } from '../ipc/contract';
@@ -61,9 +61,9 @@ function refusalKey({ reason, detail }: NonNullable<TaskView['interruption']>): 
 /**
  * The way out of every `interrupted` task (P8-3 step 11): "Resume task" and "Cancel task" at all
  * times, plus "Review workspace trust" for `workspace_trust_required` and the settings section the
- * next step names. Nothing resumes on its own.
+ * next step names. Nothing resumes on its own. `onTrustDialogChange` is told while the trust dialog covers the page.
  */
-export function InterruptedTaskNotice({ task, onChanged, onOpenSettings }: { task: TaskView; onChanged: () => void; onOpenSettings?: OpenSettings }) {
+export function InterruptedTaskNotice({ task, onChanged, onOpenSettings, onTrustDialogChange }: { task: TaskView; onChanged: () => void; onOpenSettings?: OpenSettings; onTrustDialogChange?: (open: boolean) => void }) {
   const tr = useT();
   const { busy, error, run, alertEl } = useTaskActionRunner(task.task_id, onChanged);
   const [dialogFor, setDialogFor] = useState<string | null>(null);
@@ -84,6 +84,11 @@ export function InterruptedTaskNotice({ task, onChanged, onOpenSettings }: { tas
       openedFor.current = null;
     }
   }, [dialogOpen, task.task_id]);
+  useLayoutEffect(() => {
+    if (!dialogOpen) return;
+    onTrustDialogChange?.(true);
+    return () => onTrustDialogChange?.(false);
+  }, [dialogOpen, onTrustDialogChange]);
   if (interruption === null) return null;
   const refused = refusalKey(interruption);
   const next = refused === undefined ? NEXT_KEYS[interruption.reason] : null;
