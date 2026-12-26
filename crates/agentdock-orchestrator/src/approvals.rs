@@ -66,11 +66,13 @@ use agentdock_policy::{
 };
 use agentdock_store::{NewEvent, Store, Tx};
 use serde::de::DeserializeOwned;
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::bound::{bound_within, LOCATION, TEXT, TOOL_CALL_ID};
 use crate::card_text::{self, Segment};
 use crate::lookalike::looks_like_marker;
+use crate::reported_changes::{ReportedCall, ReportedEffect};
 use crate::session_runtime::{BoxFut, PermissionContext, PermissionHandler, MODE_RESET_FAILED};
 
 /// Default lifetime of an ACP permission request (P4-3 §11: PR #25's 90 s expires when a person
@@ -171,6 +173,27 @@ pub fn timestamp_after(t: Timestamp, d: Duration) -> Option<Timestamp> {
     .ok()
 }
 
+/// One row of what the agent reported about a tool call before it asked (#253): its own claim,
+/// unverified, shown and nothing else.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct ReportedChange {
+    /// Redacted for display, like a location.
+    pub path: Vec<Segment>,
+    pub effect: ReportedEffect,
+    /// The path is, character for character, one of the request's `locations`.
+    pub listed: bool,
+}
+
+impl std::fmt::Debug for ReportedChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReportedChange")
+            .field("path_segments", &self.path.len())
+            .field("effect", &self.effect)
+            .field("listed", &self.listed)
+            .finish()
+    }
+}
+
 /// A pending approval as the approval card lists it (`approvals_pending`). `Debug` prints sizes
 /// and flags only: the display form of `command` and `locations` may hold a secret.
 #[derive(Clone, PartialEq, Eq)]
@@ -197,12 +220,22 @@ pub struct PendingApproval {
     pub command_redacted: bool,
     /// ACP permissions: `toolCall.locations[].path`, redacted for display and bounded.
     pub locations: Vec<Vec<Segment>>,
-    /// A redaction rule replaced part of a location; like `command_redacted`.
+    /// A redaction rule replaced part of a location or of a reported path; like
+    /// `command_redacted`.
     pub locations_redacted: bool,
+    /// Only for a request that shows neither input nor content (Codex): what earlier updates of
+    /// the same tool call reported, then the locations no reported change names. Read by the card
+    /// and its fingerprint, never by the policy.
+    pub reported_changes: Vec<ReportedChange>,
+    /// The report holds changes that `reported_changes` does not.
+    pub reported_more: bool,
+    /// The request is a file change that shows neither input nor content, and no change was
+    /// reported either: nobody can see what it does.
+    pub changes_unseen: bool,
     /// ACP permissions: what the agent says about its own review ([`agent_review`]). Shown as
     /// text and nothing else: no rule, decision or fingerprint reads it (P3-12 §1).
     pub agent_review: Option<String>,
-    /// Text of `command` or a location looks like a marker ([`crate::lookalike`]): the card warns
+    /// Text of `command`, a location or a reported path looks like a marker ([`crate::lookalike`]): the card warns
     /// that the agent wrote it. Never blocks approving (#176 round 2 review).
     pub marker_lookalike: bool,
     /// The card cannot show all of what runs: `command`, its original or a location was cut, or the
@@ -231,6 +264,9 @@ impl std::fmt::Debug for PendingApproval {
             .field("command_redacted", &self.command_redacted)
             .field("locations", &self.locations.len())
             .field("locations_redacted", &self.locations_redacted)
+            .field("reported_changes", &self.reported_changes.len())
+            .field("reported_more", &self.reported_more)
+            .field("changes_unseen", &self.changes_unseen)
             .field("agent_review", &self.agent_review.is_some())
             .field("marker_lookalike", &self.marker_lookalike)
             .field("incomplete", &self.incomplete)
@@ -247,6 +283,8 @@ impl std::fmt::Debug for PendingApproval {
 pub struct Revealed {
     pub command: Option<String>,
     pub locations: Vec<String>,
+    /// The paths of [`PendingApproval::reported_changes`], in the same order.
+    pub reported: Vec<String>,
 }
 
 impl std::fmt::Debug for Revealed {
@@ -254,6 +292,7 @@ impl std::fmt::Debug for Revealed {
         f.debug_struct("Revealed")
             .field("command_chars", &self.command.as_ref().map(String::len))
             .field("locations", &self.locations.len())
+            .field("reported", &self.reported.len())
             .finish()
     }
 }
@@ -280,6 +319,10 @@ pub(crate) struct Shown {
     /// the fallback of the segment reading ([`applied_hides`], #176 round 3 review).
     command_applied: bool,
     locations: Vec<Vec<Segment>>,
+    /// See [`PendingApproval::reported_changes`]; the location flags below cover these paths too.
+    reported_changes: Vec<ReportedChange>,
+    reported_more: bool,
+    changes_unseen: bool,
     /// Likewise for a location.
     locations_reserved: bool,
     /// Likewise for a location.
@@ -304,7 +347,14 @@ impl Shown {
     fn locations_redacted(&self) -> bool {
         self.locations_reserved
             || self.locations_applied
-            || self.locations.iter().flatten().any(Segment::hides)
+            || self.paths().flatten().any(Segment::hides)
+    }
+
+    /// Every path the card shows: the locations and the reported changes.
+    fn paths(&self) -> impl Iterator<Item = &Vec<Segment>> {
+        self.locations
+            .iter()
+            .chain(self.reported_changes.iter().map(|c| &c.path))
     }
 
     /// Approving needs a reveal first: the card hid something.
@@ -316,7 +366,7 @@ impl Shown {
     fn marker_lookalike(&self) -> bool {
         self.command
             .iter()
-            .chain(&self.locations)
+            .chain(self.paths())
             .flatten()
             .any(|s| matches!(s, Segment::Text { text } if looks_like_marker(text)))
     }
@@ -410,7 +460,11 @@ const NOT_RUN_FIELDS: &[&str] = &[
 ];
 
 impl Shown {
-    pub(crate) fn of(tool_call: &Value, redactor: &Redactor) -> Self {
+    pub(crate) fn of(
+        tool_call: &Value,
+        reported: Option<&ReportedCall>,
+        redactor: &Redactor,
+    ) -> Self {
         let raw = tool_call.get("rawInput").filter(|v| !v.is_null());
         let bare = raw.and_then(Value::as_object).and_then(|o| {
             let only = o
@@ -426,14 +480,64 @@ impl Shown {
         let (paths, readable) = location_paths(tool_call.get("locations"));
         let content_shown =
             content_is_shown(tool_call.get("content"), raw.is_some_and(holds_input));
-        let raw_call = serde_json::json!(["agentdock.approval_input.v2", tool_call]);
-        Self::new(
+        // The report is only for a request that shows nothing itself: next to a `rawInput` or a
+        // diff it would compete with what the card binds and shows.
+        let opaque = !raw.is_some_and(holds_input) && no_content(tool_call.get("content"));
+        let reported = reported.filter(|_| opaque);
+        let raw_call = serde_json::json!([
+            "agentdock.approval_input.v3",
+            tool_call,
+            reported.map(|r| serde_json::json!([r.changes, r.more]))
+        ]);
+        let mut card = Self::new(
             input,
             Locations::of(&paths, redactor),
             hmac_sha256(&*CARD_KEY, json_text(&raw_call).as_bytes()),
             redactor,
             !(readable && content_shown),
-        )
+        );
+        if let Some(reported) = reported {
+            card.add_report(reported, &paths, redactor);
+        }
+        let changes_files = matches!(
+            tool_call.get("kind").and_then(Value::as_str),
+            Some("edit" | "delete" | "move")
+        );
+        card.changes_unseen = opaque && changes_files && card.reported_changes.is_empty();
+        card
+    }
+
+    fn add_report(&mut self, reported: &ReportedCall, locations: &[&str], redactor: &Redactor) {
+        self.reported_more = reported.more;
+        if reported.changes.is_empty() {
+            return;
+        }
+        let mut rows: Vec<(&str, ReportedEffect)> = reported
+            .changes
+            .iter()
+            .map(|(path, effect)| (path.as_str(), *effect))
+            .collect();
+        for &location in locations {
+            if !rows.iter().any(|(path, _)| *path == location) {
+                rows.push((location, ReportedEffect::NotReported));
+            }
+        }
+        let paths: Vec<&str> = rows.iter().map(|(path, _)| *path).collect();
+        let shown = Locations::of(&paths, redactor);
+        self.locations_reserved |= shown.reserved;
+        self.locations_applied |= shown.applied;
+        self.incomplete |= shown.incomplete;
+        self.original.reported = shown.original;
+        self.reported_changes = shown
+            .shown
+            .into_iter()
+            .zip(rows)
+            .map(|(path, (raw, effect))| ReportedChange {
+                path,
+                effect,
+                listed: locations.contains(&raw),
+            })
+            .collect();
     }
 
     /// A host-policy card: the operation's recorded target (`operations.target_json`, the
@@ -490,6 +594,9 @@ impl Shown {
             command_reserved,
             command_applied,
             locations: locations.shown,
+            reported_changes: vec![],
+            reported_more: false,
+            changes_unseen: false,
             locations_reserved: locations.reserved,
             locations_applied: locations.applied,
             incomplete: command_truncated
@@ -501,6 +608,7 @@ impl Shown {
             original: Revealed {
                 command: original,
                 locations: locations.original,
+                reported: vec![],
             },
             agent_review: None,
         }
@@ -535,11 +643,15 @@ fn location_paths(locations: Option<&Value>) -> (Vec<&str>, bool) {
 /// diff, a text block, a terminal). Content without `rawInput` would reach the user only through
 /// the agent's title (#149 round 4 review).
 fn content_is_shown(content: Option<&Value>, has_input: bool) -> bool {
+    no_content(content)
+        || matches!(content, Some(Value::Array(items))
+            if has_input && items.iter().all(renderable_content))
+}
+
+fn no_content(content: Option<&Value>) -> bool {
     match content {
         None | Some(Value::Null) => true,
-        Some(Value::Array(items)) => {
-            items.is_empty() || (has_input && items.iter().all(renderable_content))
-        }
+        Some(Value::Array(items)) => items.is_empty(),
         Some(_) => false,
     }
 }
@@ -643,12 +755,15 @@ pub(crate) fn card_fingerprint(
                     s.locations,
                     s.locations_reserved,
                     s.locations_applied,
+                    s.reported_changes,
+                    s.reported_more,
+                    s.changes_unseen,
                     s.incomplete,
                     s.input_mac.as_str()
                 ])
             });
             let parts = serde_json::json!([
-                "agentdock.approval_card.v6",
+                "agentdock.approval_card.v7",
                 stored.as_str(),
                 classified,
                 shown
@@ -941,6 +1056,11 @@ impl Record {
             command_redacted: shown.is_some_and(Shown::command_redacted),
             locations: shown.map(|s| s.locations.clone()).unwrap_or_default(),
             locations_redacted: shown.is_some_and(Shown::locations_redacted),
+            reported_changes: shown
+                .map(|s| s.reported_changes.clone())
+                .unwrap_or_default(),
+            reported_more: shown.is_some_and(|s| s.reported_more),
+            changes_unseen: shown.is_some_and(|s| s.changes_unseen),
             agent_review: shown.and_then(|s| s.agent_review.clone()),
             marker_lookalike: shown.is_some_and(Shown::marker_lookalike),
             incomplete: shown.is_some_and(|s| s.incomplete),
@@ -1662,6 +1782,7 @@ fn prepare(
     tool_call: &Value,
     options: &[PermissionOptionView],
     meta: Option<&Value>,
+    reported: Option<&ReportedCall>,
     expires_at: Option<Timestamp>,
 ) -> Result<Prepared, String> {
     let info = store
@@ -1694,6 +1815,9 @@ fn prepare(
     let adapter = own.as_ref().map(|s| s.adapter_id.as_str().to_owned());
 
     let scope = scope_of(row.worktree_path.as_deref());
+    // Safety boundary (#253): `reported` is the agent's earlier claim and goes to the card only.
+    // Classified, it would make a Codex delete or move look like a visible edit that a
+    // `workspace_edit` Allow rule approves.
     let (class, verdict, exclusions) = classify_checked(tool_call, scope.as_ref());
     // P8-3b: a `review` session is read-only (`builtin.reviewer_read_only`); a session whose
     // role cannot be read is refused unrecorded, never decided by the ordinary rules. P4-7: the
@@ -1782,7 +1906,7 @@ fn prepare(
         expires_at,
         request_kind: None,
     };
-    let mut shown = Shown::of(tool_call, redactor);
+    let mut shown = Shown::of(tool_call, reported, redactor);
     shown.agent_review = agent_review(tool_call, meta, redactor);
     Ok(Prepared {
         project: info.project_id,
@@ -2046,7 +2170,7 @@ impl ApprovalService {
             tool_call,
             options,
             meta,
-            reported: _,
+            reported,
             connection,
         } = ctx;
         // §5 step 6: a pending approval keeps only a weak reference.
@@ -2070,6 +2194,7 @@ impl ApprovalService {
                     &tool_call,
                     &options,
                     meta.as_ref(),
+                    reported.as_ref(),
                     expires_at,
                 )
             })
@@ -3230,7 +3355,15 @@ pub(crate) mod tests {
     const SECRET: &str = "sekrit-value-123";
 
     fn shown(tool_call: Value) -> Shown {
-        Shown::of(&tool_call, &Redactor::new(&[SECRET.to_owned()], &[]))
+        shown_with(tool_call, None)
+    }
+
+    fn shown_with(tool_call: Value, reported: Option<&ReportedCall>) -> Shown {
+        Shown::of(
+            &tool_call,
+            reported,
+            &Redactor::new(&[SECRET.to_owned()], &[]),
+        )
     }
 
     impl Shown {
@@ -3749,6 +3882,240 @@ pub(crate) mod tests {
         assert!(!s.locations_redacted());
     }
 
+    /// codex-acp's permission request for a file change.
+    fn patch(locations: &[&str]) -> Value {
+        let locations: Vec<Value> = locations
+            .iter()
+            .map(|p| serde_json::json!({"path": p}))
+            .collect();
+        serde_json::json!({"toolCallId": "call_1", "title": "Edit files", "kind": "edit",
+                           "locations": locations})
+    }
+
+    fn report(changes: &[(&str, ReportedEffect)]) -> ReportedCall {
+        ReportedCall {
+            changes: changes.iter().map(|(p, e)| ((*p).into(), *e)).collect(),
+            more: false,
+        }
+    }
+
+    impl Shown {
+        fn reported(&self) -> Vec<(String, ReportedEffect, bool)> {
+            self.reported_changes
+                .iter()
+                .map(|c| (card_text::flatten(&c.path), c.effect, c.listed))
+                .collect()
+        }
+    }
+
+    /// #253: Codex's request shows nothing but its locations; the card adds what the agent
+    /// reported before it asked.
+    #[test]
+    fn an_opaque_edit_lists_the_reported_changes() {
+        use ReportedEffect::{Edited, Emptied, NewFile};
+        let mut earlier = report(&[("a.rs", Edited), ("b.rs", Emptied), ("c.rs", NewFile)]);
+        let call = patch(&["a.rs", "b.rs", "c.rs"]);
+        let s = shown_with(call.clone(), Some(&earlier));
+        assert_eq!(
+            s.reported(),
+            [
+                ("a.rs".into(), Edited, true),
+                ("b.rs".into(), Emptied, true),
+                ("c.rs".into(), NewFile, true)
+            ]
+        );
+        assert_eq!(s.original.reported, ["a.rs", "b.rs", "c.rs"]);
+        assert!(!s.reported_more && !s.changes_unseen && !s.hides() && !s.incomplete);
+        earlier.more = true;
+        assert!(shown_with(call, Some(&earlier)).reported_more);
+        let view = record(ApprovalSource::AcpPermission).pending_view(Some(&s));
+        assert_eq!(view.reported_changes, s.reported_changes);
+        // An empty content list, a null one and an empty `rawInput` show nothing either.
+        for (key, value) in [
+            ("content", serde_json::json!([])),
+            ("content", Value::Null),
+            ("rawInput", serde_json::json!({})),
+        ] {
+            let mut call = patch(&["a.rs"]);
+            call[key] = value;
+            let s = shown_with(call, Some(&report(&[("a.rs", Edited)])));
+            assert_eq!(s.reported(), [("a.rs".into(), Edited, true)], "{key}");
+        }
+    }
+
+    /// codex-acp 2.9.0's move: the request lists the source, the report names the destination.
+    #[test]
+    fn a_path_outside_the_listed_locations_is_marked() {
+        use ReportedEffect::{Edited, NotReported};
+        let s = shown_with(patch(&["old.rs"]), Some(&report(&[("new.rs", Edited)])));
+        assert_eq!(
+            s.reported(),
+            [
+                ("new.rs".into(), Edited, false),
+                ("old.rs".into(), NotReported, true)
+            ]
+        );
+        // Compared as written: another spelling of a listed path is not taken for it.
+        let s = shown_with(patch(&["old.rs"]), Some(&report(&[("./old.rs", Edited)])));
+        assert!(!s.reported_changes[0].listed);
+    }
+
+    /// codex-acp 2.14's move: the request lists both ends.
+    #[test]
+    fn both_ends_of_a_move_listed() {
+        use ReportedEffect::{NoText, NotReported};
+        let call = patch(&["old.rs", "new.rs"]);
+        let s = shown_with(call, Some(&report(&[("new.rs", NoText)])));
+        assert_eq!(
+            s.reported(),
+            [
+                ("new.rs".into(), NoText, true),
+                ("old.rs".into(), NotReported, true)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_request_with_input_ignores_the_report() {
+        let earlier = report(&[("b.rs", ReportedEffect::Emptied)]);
+        let bare = patch(&["a.rs"]);
+        assert_eq!(
+            shown_with(bare.clone(), Some(&earlier)).reported().len(),
+            2,
+            "the same request without input lists the report"
+        );
+        for (key, value) in [
+            ("rawInput", serde_json::json!({"file_path": "a.rs"})),
+            (
+                "content",
+                serde_json::json!([{"type": "diff", "path": "a.rs", "newText": "x"}]),
+            ),
+        ] {
+            let mut call = bare.clone();
+            call[key] = value;
+            let s = shown_with(call.clone(), Some(&earlier));
+            assert_eq!(s, shown(call), "{key}");
+            assert!(s.reported_changes.is_empty() && !s.changes_unseen, "{key}");
+        }
+    }
+
+    #[test]
+    fn an_opaque_edit_without_a_report_is_unseen() {
+        for kind in ["edit", "delete", "move"] {
+            let mut call = patch(&["a.rs"]);
+            call["kind"] = serde_json::json!(kind);
+            let s = shown(call.clone());
+            assert!(s.changes_unseen, "{kind}");
+            assert!(!s.incomplete && s.reported_changes.is_empty(), "{kind}");
+            // Something was reported, but nothing the card can name.
+            let lost = ReportedCall {
+                changes: vec![],
+                more: true,
+            };
+            let s = shown_with(call.clone(), Some(&lost));
+            assert!(s.changes_unseen && s.reported_more, "{kind}");
+            assert!(s.reported_changes.is_empty(), "{kind}");
+            let earlier = report(&[("a.rs", ReportedEffect::Edited)]);
+            assert!(!shown_with(call, Some(&earlier)).changes_unseen, "{kind}");
+        }
+        let mut run = patch(&["a.rs"]);
+        run["kind"] = serde_json::json!("execute");
+        assert!(!shown(run).changes_unseen);
+    }
+
+    #[test]
+    fn reported_paths_are_redacted_and_need_a_reveal() {
+        let raw = format!("/w/{SECRET}/new.rs");
+        let earlier = report(&[(raw.as_str(), ReportedEffect::Edited)]);
+        let s = shown_with(patch(&["old.rs"]), Some(&earlier));
+        assert!(!s.reported()[0].0.contains(SECRET));
+        assert!(s.locations_redacted() && s.hides());
+        assert_eq!(s.original.reported, [raw.as_str(), "old.rs"]);
+        assert!(!format!("{s:?}").contains(SECRET));
+        let rec = record(ApprovalSource::AcpPermission);
+        let fp = rec.card_fingerprint(Some(&s));
+        assert_eq!(
+            check_card(&rec, Some(&s), Outcome::Approved, &fp, false),
+            Err(ApprovalError::RevealRequired)
+        );
+        assert_eq!(
+            check_card(&rec, Some(&s), Outcome::Approved, &fp, true),
+            Ok(())
+        );
+        // A character the card cannot show needs a reveal too, and a marker look-alike warns.
+        let odd = report(&[("new\u{E000}.rs", ReportedEffect::Edited)]);
+        assert!(shown_with(patch(&["old.rs"]), Some(&odd)).hides());
+        let fake = report(&[("[REDACTED:api_key]", ReportedEffect::Edited)]);
+        let fake = shown_with(patch(&["old.rs"]), Some(&fake));
+        assert!(fake.marker_lookalike() && !fake.hides());
+        assert!(!shown(patch(&["old.rs"])).marker_lookalike());
+    }
+
+    #[test]
+    fn the_card_fingerprint_binds_the_report() {
+        use ReportedEffect::{Edited, Emptied};
+        let rec = record(ApprovalSource::AcpPermission);
+        let card = |r: Option<&ReportedCall>| {
+            let s = shown_with(patch(&["a.rs"]), r);
+            (rec.card_fingerprint(Some(&s)), s)
+        };
+        let one = report(&[("a.rs", Edited)]);
+        let (base, shown_base) = card(Some(&one));
+        assert_eq!(base, card(Some(&one)).0);
+        let mut more = one.clone();
+        more.more = true;
+        for other in [
+            None,
+            Some(&report(&[("a.rs", Emptied)])),
+            Some(&report(&[("b.rs", Edited)])),
+            Some(&more),
+        ] {
+            assert_ne!(base, card(other).0, "{other:?}");
+        }
+        // What the card hid still counts: equal cards, different originals.
+        let hidden = |c: char| {
+            let path = format!("d/cookie={}", c.to_string().repeat(8));
+            card(Some(&report(&[(path.as_str(), Edited)])))
+        };
+        let ((fp_a, a), (fp_b, b)) = (hidden('a'), hidden('b'));
+        assert_eq!(a.reported(), b.reported(), "the test needs equal cards");
+        assert_ne!(fp_a, fp_b);
+        // The displayed rows themselves are bound, not only the raw report.
+        for change in [
+            |s: &mut Shown| s.reported_changes[0].listed = false,
+            |s: &mut Shown| s.reported_changes[0].effect = Emptied,
+            |s: &mut Shown| s.reported_changes[0].path.clear(),
+            |s: &mut Shown| s.reported_more = true,
+            |s: &mut Shown| s.changes_unseen = true,
+        ] {
+            let mut s = shown_base.clone();
+            change(&mut s);
+            assert_ne!(base, rec.card_fingerprint(Some(&s)));
+        }
+    }
+
+    /// The report is only a claim: it does not take the decision away from the user.
+    #[test]
+    fn the_report_never_makes_a_card_deny_only() {
+        let earlier = report(&[
+            ("a.rs", ReportedEffect::Edited),
+            ("/elsewhere/b.rs", ReportedEffect::Emptied),
+        ]);
+        let rec = record(ApprovalSource::AcpPermission);
+        let s = shown_with(patch(&["a.rs"]), Some(&earlier));
+        assert_eq!(s.reported_changes.len(), 2);
+        assert!(!s.incomplete);
+        let fp = rec.card_fingerprint(Some(&s));
+        assert_eq!(
+            check_card(&rec, Some(&s), Outcome::Approved, &fp, false),
+            Ok(())
+        );
+        // The same diffs inside the request itself, without input, still are.
+        let mut call = patch(&["a.rs"]);
+        call["content"] = serde_json::json!([{"type": "diff", "path": "a.rs", "newText": "x"}]);
+        assert!(shown(call).incomplete);
+    }
+
     /// The original input, before redaction, is kept for a reveal and never printed by `Debug`.
     #[test]
     fn shown_keeps_the_original_for_a_reveal() {
@@ -3950,7 +4317,7 @@ pub(crate) mod tests {
         let secret = "pre\u{E000}fix-secret-9";
         let redactor = Redactor::new(&[secret.to_owned()], &[]);
         let call = serde_json::json!({"rawInput": {"command": format!("echo {secret}")}});
-        let s = Shown::of(&call, &redactor);
+        let s = Shown::of(&call, None, &redactor);
         let segs = s.command.clone().unwrap();
         assert!(!segs.iter().any(Segment::hides), "{segs:?}");
         let flat = card_text::flatten(&segs);
@@ -3961,6 +4328,7 @@ pub(crate) mod tests {
         let redactor = Redactor::new(&[plain.to_owned()], &[]);
         let s = Shown::of(
             &serde_json::json!({"rawInput": {"command": format!("echo {plain}")}}),
+            None,
             &redactor,
         );
         assert!(s.command.unwrap().iter().any(Segment::hides));

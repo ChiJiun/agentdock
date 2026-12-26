@@ -56,7 +56,7 @@ pub mod trust_gate;
 pub use acceptance::{AcceptanceError, AcceptanceService, ChecklistInput};
 pub use approvals::{
     timestamp_after, ApprovalError, ApprovalService, CancelActor, Clock, PendingApproval,
-    RefusalObserver, Revealed, SystemClock, UserDecision, DEFAULT_ACP_TTL,
+    RefusalObserver, ReportedChange, Revealed, SystemClock, UserDecision, DEFAULT_ACP_TTL,
 };
 pub use card_text::Segment;
 pub use client_fs::{agent_config_paths, ClientFsService, FsDenyReason};
@@ -64,6 +64,7 @@ pub use error::{DispatchRefusal, OrchestratorError};
 pub use guarded::{EffectOutcome, GuardError, OperationRequest};
 pub use publish::{PublishError, PublishService, Reconciliation};
 pub use publish_pr::{GitHubAccess, PrPreview, PrRequest, PublishedPr};
+pub use reported_changes::ReportedEffect;
 pub use session_runtime::{
     BoxFut, DispatchGate, PermissionContext, PermissionHandler, PromptOrigin, SessionConfig,
     SessionRuntime,

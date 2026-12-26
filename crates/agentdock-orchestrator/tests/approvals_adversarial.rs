@@ -25,8 +25,8 @@ use agentdock_core::{
 use agentdock_orchestrator::card_text::flatten;
 use agentdock_orchestrator::{
     timestamp_after, ApprovalError, ApprovalService, BoxFut, CancelActor, Clock, OrchestratorError,
-    PendingApproval, PermissionContext, PermissionHandler, PromptOrigin, RefusalObserver, Revealed,
-    SessionConfig, SessionRuntime, UserDecision, DEFAULT_ACP_TTL,
+    PendingApproval, PermissionContext, PermissionHandler, PromptOrigin, RefusalObserver,
+    ReportedEffect, Revealed, SessionConfig, SessionRuntime, UserDecision, DEFAULT_ACP_TTL,
 };
 
 /// The card's command with its markers written out (`card_text::flatten`).
@@ -2934,6 +2934,10 @@ const UI_EDIT: &str = r#"{"version": 1, "rules": [{"id": "ui.auto.workspace_edit
 
 /// A `permission` session whose request the test picks per turn, with fake worktree files.
 async fn switched(h: &H) -> (Arc<SessionRuntime>, Arc<Switch>) {
+    switched_in(h, "permission").await
+}
+
+async fn switched_in(h: &H, scenario: &str) -> (Arc<SessionRuntime>, Arc<Switch>) {
     for (name, text) in [
         ("README.md", "# readme"),
         ("a.txt", "a"),
@@ -2949,7 +2953,7 @@ async fn switched(h: &H) -> (Arc<SessionRuntime>, Arc<Switch>) {
         tool_call: Mutex::new(execute("cargo test")),
         options: Mutex::new(None),
     });
-    let cfg = h.env.config(mock_agent(), "permission", &[]);
+    let cfg = h.env.config(mock_agent(), scenario, &[]);
     let rt = launch(h, cfg, Arc::clone(&switch) as Arc<dyn PermissionHandler>).await;
     h.env.set_running();
     (rt, switch)
@@ -3324,6 +3328,107 @@ async fn fake_diff_asks_with_edit_allow() {
         assert!(!outside.exists());
         finish_command_session(h, rt).await;
     }
+}
+
+/// The mock's `CODEX-PATCH` prompt: a report of an edit of `path`, then a request for `location`.
+fn codex_prompt(path: &str, location: &str) -> String {
+    let diff = json!({"type": "diff", "path": path, "oldText": "a", "newText": "b"});
+    let patch = json!({"content": [diff], "locations": [{"path": location}]});
+    format!("CODEX-PATCH: {patch}")
+}
+
+fn reported(p: &PendingApproval) -> Vec<(String, ReportedEffect, bool)> {
+    p.reported_changes
+        .iter()
+        .map(|c| (flatten(&c.path), c.effect, c.listed))
+        .collect()
+}
+
+async fn decide_card(h: &H, p: &PendingApproval, decision: UserDecision) {
+    h.svc
+        .resolve_by_user(
+            &h.env.task,
+            &p.approval_id,
+            decision,
+            &p.operation_fingerprint,
+        )
+        .await
+        .unwrap();
+}
+
+/// #253: the diff Codex reported before it asked reaches the card, and only the card. It looks
+/// like a visible edit of the listed file, which a `workspace_edit` Allow rule approves when the
+/// request itself carries it; the opaque request still asks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reported_diff_never_enables_auto_approval() {
+    let h = harness("reported diff", Rules::File(UI_EDIT));
+    let (rt, sw) = switched_in(&h, "scripted").await;
+    let a = abs(&h, "a.txt");
+    let text = codex_prompt(&a, &a);
+    // Precondition: with the same report, a request that carries the diff is approved.
+    *sw.tool_call.lock().unwrap() = gemini_edit(Path::new(&a));
+    finished(prompt(&rt, &text)).await.unwrap();
+    let r = resolutions(&h);
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].payload["policy_rule_id"], "ui.auto.workspace_edit");
+
+    *sw.tool_call.lock().unwrap() = codex_patch(&a);
+    let turn = prompt(&rt, &text);
+    let p = pending(&h).await;
+    assert_eq!(
+        reported(&p),
+        [(a, ReportedEffect::Edited, true)],
+        "the report arrived"
+    );
+    assert_eq!(p.classified_kind, Some(WireClass::WorkspaceEdit));
+    assert_eq!(resolutions(&h).len(), 1, "policy resolved");
+    decide_card(&h, &p, UserDecision::Deny).await;
+    finished(turn).await.unwrap();
+    assert_eq!(resolutions(&h)[1].actor.kind, ActorKind::User);
+    finish_command_session(h, rt).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_codex_edit_with_a_report_can_be_approved_by_the_user() {
+    let h = harness("reported approve", Rules::None);
+    let file = abs(&h, "edit me.txt");
+    let (sid, rt, turn) = start(&h, "scripted", &[], &codex_prompt(&file, &file), None).await;
+    let p = pending(&h).await;
+    assert_eq!(reported(&p), [(file, ReportedEffect::Edited, true)]);
+    assert!(!p.changes_unseen && !p.incomplete);
+    decide_card(&h, &p, UserDecision::Approve).await;
+    assert_eq!(finished(turn).await.unwrap(), StopReason::EndTurn);
+    assert!(printed(&h, &sid).contains("approved"));
+    finish_command_session(h, rt).await;
+}
+
+/// A reported path outside the worktree is shown and marked. It decides nothing: the request is
+/// classified and asked like the same request with an ordinary report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_report_outside_the_worktree_is_shown_and_changes_no_decision() {
+    let h = harness("reported outside", Rules::File(UI_EDIT));
+    let (rt, sw) = switched_in(&h, "scripted").await;
+    let a = abs(&h, "a.txt");
+    let outside = h.env.dir.path().join("outside.txt");
+    let outside = outside.to_string_lossy().into_owned();
+    *sw.tool_call.lock().unwrap() = codex_patch(&a);
+    for path in [&a, &outside] {
+        let before = resolutions(&h).len();
+        let turn = prompt(&rt, &codex_prompt(path, &a));
+        let p = pending(&h).await;
+        let listed = path == &a;
+        assert_eq!(
+            reported(&p)[0],
+            (path.clone(), ReportedEffect::Edited, listed)
+        );
+        assert_eq!(p.classified_kind, Some(WireClass::WorkspaceEdit));
+        assert!(!p.incomplete);
+        assert_eq!(resolutions(&h).len(), before, "policy resolved");
+        decide_card(&h, &p, UserDecision::Approve).await;
+        finished(turn).await.unwrap();
+    }
+    assert!(!Path::new(&outside).exists());
+    finish_command_session(h, rt).await;
 }
 
 /// Antigravity CLI 1.5.30's edit request as the alpha.1 walkthrough recorded it.

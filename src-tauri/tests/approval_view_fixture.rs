@@ -8,7 +8,7 @@ use agentdock_core::{ApprovalId, ApprovalSource, PolicyClass, Sha256Hex, TaskId,
 use agentdock_desktop::commands::approvals::{
     approval_error_code, ApprovalRevealView, ApprovalView, Decision, PolicyHint,
 };
-use agentdock_orchestrator::{ApprovalError, Segment};
+use agentdock_orchestrator::{ApprovalError, ReportedChange, ReportedEffect, Segment};
 
 fn set(value: &serde_json::Value, key: &str) -> BTreeSet<String> {
     value[key]
@@ -84,6 +84,16 @@ fn all_rules() -> Vec<RedactionRule> {
     })
 }
 
+fn all_effects() -> Vec<ReportedEffect> {
+    walk(ReportedEffect::NewFile, |e| match e {
+        ReportedEffect::NewFile => Some(ReportedEffect::Emptied),
+        ReportedEffect::Emptied => Some(ReportedEffect::Edited),
+        ReportedEffect::Edited => Some(ReportedEffect::NoText),
+        ReportedEffect::NoText => Some(ReportedEffect::NotReported),
+        ReportedEffect::NotReported => None,
+    })
+}
+
 fn all_decisions() -> Vec<Decision> {
     walk(Decision::Approve, |d| match d {
         Decision::Approve => Some(Decision::Deny),
@@ -111,6 +121,15 @@ fn approval_view_serializes_exactly_like_shared_fixture() {
             text: "src/app.ts".into(),
         }]],
         locations_redacted: false,
+        reported_changes: vec![ReportedChange {
+            path: vec![Segment::Text {
+                text: "src/app.ts".into(),
+            }],
+            effect: ReportedEffect::Edited,
+            listed: true,
+        }],
+        reported_more: false,
+        changes_unseen: false,
         marker_lookalike: false,
         incomplete: false,
         agent_review: Some("approved".into()),
@@ -133,6 +152,7 @@ fn approval_reveal_serializes_exactly_like_shared_fixture() {
     let view = ApprovalRevealView {
         command: Some("curl -H 'Cookie: sid=example-only' https://example.test".into()),
         locations: vec!["src/app.ts".into()],
+        reported: vec!["src/app.ts".into()],
     };
     assert_eq!(
         serde_json::to_value(&view).unwrap(),
@@ -165,6 +185,18 @@ fn approval_values_match_fixture() {
         })
         .collect();
     assert_eq!(hints, set(&fixture, "policy_hints"));
+
+    let effects: BTreeSet<String> = all_effects()
+        .into_iter()
+        .map(|e| {
+            serde_json::to_value(e)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(effects, set(&fixture, "reported_effects"));
 
     // The accepted strings of `Decision`: every fixture value parses, and the parsed variants
     // are exactly the walked ones.

@@ -1,4 +1,5 @@
 {
   "command": "curl -H 'Cookie: sid=example-only' https://example.test",
-  "locations": ["src/app.ts"]
+  "locations": ["src/app.ts"],
+  "reported": ["src/app.ts"]
 }
