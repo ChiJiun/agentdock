@@ -1000,6 +1000,43 @@ async fn close_disconnected_after_restart() {
     assert_replays(&env.store);
 }
 
+/// #83 item 9: another thread has the store. On a runtime with this one thread the future that
+/// makes it let go runs only if the close waits for the store somewhere else.
+#[tokio::test(flavor = "current_thread")]
+async fn close_disconnected_does_not_block_the_runtime() {
+    let env = Env::new("close off the runtime");
+    let handler = FakeHandler::new(Mode::Passive, &env.store);
+    let cfg = env.config(mock_agent(), "exit-mid-turn", &[]);
+    let sid = cfg.session_id.clone();
+    let rt = launch(&env, cfg, &handler).await;
+    assert!(rt.prompt("go", PromptOrigin::User).await.is_err());
+    env.wait_state(&sid, SessionState::Disconnected, LONG).await;
+    drop(rt);
+
+    let (locked, has_store) = tokio::sync::oneshot::channel();
+    let (let_go, told) = std::sync::mpsc::channel::<()>();
+    let store = Arc::clone(&env.store);
+    let holder = std::thread::spawn(move || {
+        store
+            .transact(|_| {
+                locked.send(()).unwrap();
+                Ok(told.recv_timeout(LONG).is_ok())
+            })
+            .unwrap()
+    });
+    has_store.await.unwrap();
+    let close =
+        SessionRuntime::close_disconnected(Arc::clone(&env.store), &sid, SessionOutcome::Abandoned);
+    let (closed, ()) = tokio::join!(close, async { let_go.send(()).unwrap_or_default() });
+    closed.unwrap();
+    assert!(
+        holder.join().unwrap(),
+        "the close blocked the runtime thread"
+    );
+    assert_eq!(env.session_state(&sid), SessionState::Closed);
+    assert_replays(&env.store);
+}
+
 // ---- P3-10b: session launch snapshot (`session.config_reported`) ---------------------------
 
 type Ev = agentdock_core::EventEnvelope;

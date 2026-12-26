@@ -40,7 +40,7 @@ use agentdock_orchestrator::tasks::{
     PhaseOutcome, PhaseView, PrCiStatusView, PublishBlocker, RecordedPr, StayReason, StoreSink,
     TestHookFn,
 };
-use agentdock_orchestrator::{EffectOutcome, TaskError, TaskTestHooks, UserDecision};
+use agentdock_orchestrator::{EffectOutcome, GuardError, TaskError, TaskTestHooks, UserDecision};
 use agentdock_store::{CheckRow, OpenOptions, Store};
 use common::pr_fx::{
     checks, held, no_checks, pull, sha, times, PrFx, CHECK_FIELDS, CHECK_LINK, REPO,
@@ -50,8 +50,8 @@ use common::task_fx::{
     task_change_to, task_changes, tc, Fx as TaskFx, Opts, LONG,
 };
 use common::{
-    all_events, append_to, assert_replays, migrate_own_db, seed_db, session_change, task_change,
-    TempDir,
+    all_events, append_to, assert_replays, force_kill_image, migrate_own_db, seed_db,
+    session_change, task_change, TempDir,
 };
 use serde_json::json;
 
@@ -1747,6 +1747,43 @@ async fn ci_failure_sends_back_once_per_head() {
     cancelled(&fx).await;
 }
 
+/// #83 item 5: the implementation session ended while the task was in `ci`. After T38 it is closed
+/// before the new one starts, which gets the failed check with the hand-over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ci_failure_after_the_agent_exited_starts_a_new_session() {
+    let pending = checks(&[("ci", "build", "pending")]);
+    let fx = ci_with_agent("ci-back-dead", Opts::default(), pending).await;
+    let old = fx.wait_session(&fx.task, SessionState::Idle).await;
+    force_kill_image(&fx.exe);
+    fx.wait_events(&fx.task, "the old session disconnected", |evs| {
+        session_moved(evs, &old, "idle", "disconnected").is_some()
+    })
+    .await;
+    assert_eq!(fx.state(), TaskState::Ci);
+    fx.script(vec![open_at(&sha(1)), failing("build")]);
+    let sent = prompt(&fx, 1).await;
+
+    let events = fx.task_events(&fx.task);
+    let t38s = t38s(&fx);
+    assert_eq!(t38s.len(), 1);
+    let closed = session_moved(&events, &old, "disconnected", "closed").unwrap();
+    assert_eq!(closed.payload["outcome"], "superseded");
+    let new = fx.sessions(&fx.task).last().unwrap().id.clone();
+    let created = events
+        .iter()
+        .find(|e| e.event_type.as_str() == "session.created" && e.session_id.as_ref() == Some(&new))
+        .unwrap();
+    assert_eq!(created.payload["supersedes_session_id"], old.as_str());
+    assert!(t38s[0].seq < closed.seq && closed.seq < created.seq && created.seq < sent.seq);
+    assert_eq!(sent.session_id.as_ref(), Some(&new));
+    assert_eq!(sent.payload["origin"], "handoff");
+    let text = prompt_text(&sent);
+    assert!(text.contains("- ci / build\n"), "{text}");
+    assert_eq!(fx.sessions(&fx.task).len(), 2);
+    assert_eq!(fx.state(), TaskState::Running);
+    cancelled(&fx).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failure_with_pending_checks_waits() {
     let rows = checks(&[("ci", "build", "fail"), ("ci", "docs", "pending")]);
@@ -2549,6 +2586,179 @@ async fn give_up_does_not_touch_a_running_push() {
     push.await.unwrap().unwrap();
     assert_eq!(status(&fx).await.pushed_sha, Some(sha(1)));
     assert_replays(&fx.store);
+}
+
+/// Says so when it is dropped, and holds the thread that drops it until it is told to go on.
+struct HeldDrop {
+    dropping: Option<tokio::sync::oneshot::Sender<()>>,
+    go_on: std::sync::mpsc::Receiver<()>,
+}
+
+impl Drop for HeldDrop {
+    fn drop(&mut self) {
+        let _ = self.dropping.take().unwrap().send(());
+        let _ = tokio::task::block_in_place(|| self.go_on.recv_timeout(LONG));
+    }
+}
+
+/// Starts an operation that runs until it is aborted (and `held` is dropped); the user approved
+/// it and `operation.started` is written.
+async fn running_operation(
+    fx: &PrFx,
+    kind: OperationKind,
+    target: serde_json::Value,
+    held: Option<HeldDrop>,
+) -> tokio::task::JoinHandle<Result<serde_json::Value, GuardError>> {
+    let (begun, runs) = tokio::sync::oneshot::channel();
+    let forever = async move {
+        let _held = held;
+        begun.send(()).unwrap();
+        std::future::pending::<()>().await;
+    };
+    let never = EffectOutcome::Succeeded { result: json!({}) };
+    let run = fx.start_until(kind, target, never, forever);
+    fx.decide(UserDecision::Approve).await;
+    tokio::time::timeout(LONG, runs)
+        .await
+        .expect("the operation started")
+        .unwrap();
+    run
+}
+
+/// Every `operation.outcome_unknown` of the task as `(seq, operation, cause)`.
+fn unknown_outcomes(fx: &PrFx) -> Vec<(u64, String, String)> {
+    let mut events = fx.task_events(&fx.task);
+    events.retain(|e| e.event_type.as_str() == "operation.outcome_unknown");
+    let text = |v: &serde_json::Value| v.as_str().unwrap().to_owned();
+    let of = |e: EventEnvelope| {
+        let (op, cause) = (&e.payload["operation_id"], &e.payload["cause"]);
+        (e.seq, text(op), text(cause))
+    };
+    events.into_iter().map(of).collect()
+}
+
+/// #83 item 1: H0's steps are not one step. A push that starts while step 1 still waits for the
+/// end of another operation is not in its list, so step 3 refuses; the next cancel finds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_overtaken_by_an_operation_start_fails_then_succeeds() {
+    let mut fx = PrFx::published("cancel-started").await;
+    fx.approvals = fx.fx.approvals();
+    let (dropping, aborted) = tokio::sync::oneshot::channel();
+    let (go_on, told) = std::sync::mpsc::channel();
+    let held = HeldDrop {
+        dropping: Some(dropping),
+        go_on: told,
+    };
+    let comment = OperationKind::PrComment;
+    let first = running_operation(&fx, comment, comment_target(), Some(held)).await;
+    let first_op = fx.last_operation();
+    let cancel = {
+        let (svc, task) = (fx.svc().clone(), fx.task.clone());
+        tokio::spawn(async move { svc.cancel(&task).await })
+    };
+    tokio::time::timeout(LONG, aborted)
+        .await
+        .expect("step 1 aborted the first operation")
+        .unwrap();
+    let target = fx.push_target(&sha(2));
+    let second = running_operation(&fx, OperationKind::GitPush, target, None).await;
+    let second_op = fx.last_operation();
+    let changes = task_changes(&fx.task_events(&fx.task));
+    go_on.send(()).unwrap();
+
+    let refused = cancel.await.unwrap();
+    assert!(
+        matches!(refused, Err(TaskError::Transition(_))),
+        "{refused:?}"
+    );
+    assert_eq!(task_changes(&fx.task_events(&fx.task)), changes);
+    assert_eq!(fx.state(), TaskState::Pr);
+    let states = || -> Vec<(String, OperationState)> {
+        let ops = fx.store.operations_of(&fx.task).unwrap();
+        let mine = |id: &str| [first_op.as_str(), second_op.as_str()].contains(&id);
+        ops.into_iter()
+            .map(|o| (o.id.as_str().to_owned(), o.state))
+            .filter(|(id, _)| mine(id))
+            .collect()
+    };
+    let (a, b) = (first_op.as_str().to_owned(), second_op.as_str().to_owned());
+    let lost = OperationState::OutcomeUnknown;
+    let half = [(a.clone(), lost), (b.clone(), OperationState::Started)];
+    assert_eq!(states(), half);
+
+    fx.svc().cancel(&fx.task).await.unwrap();
+    assert_eq!(fx.state(), TaskState::Cancelled);
+    assert_eq!(states(), [(a.clone(), lost), (b.clone(), lost)]);
+    let ended = unknown_outcomes(&fx);
+    let causes: Vec<_> = ended
+        .iter()
+        .map(|(_, op, why)| (op, why.as_str()))
+        .collect();
+    assert_eq!(causes, [(&a, "killed"), (&b, "killed")]);
+    let events = fx.task_events(&fx.task);
+    assert!(ended[1].0 < task_change_to(&events, "cancelled").unwrap().seq);
+    for run in [first, second] {
+        let end = run.await.unwrap();
+        assert!(matches!(end, Err(GuardError::OutcomeUnknown)), "{end:?}");
+    }
+    assert_replays(&fx.store);
+}
+
+/// #83 item 7: a push that starts after `fail_pr` looked for open operations and before H0 step 1
+/// is killed and recorded before T36. The failed task then needs its result before a retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_started_while_giving_up_is_recorded_before_t36() {
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let open = Arc::new(tokio::sync::Semaphore::new(0));
+    let (r, o) = (reached.clone(), open.clone());
+    let hold: TestHookFn = Arc::new(move || {
+        let (r, o) = (r.clone(), o.clone());
+        Box::pin(async move {
+            r.notify_one();
+            drop(o.acquire().await.unwrap());
+        })
+    });
+    let hooks = TaskTestHooks {
+        phase_exit_after_plan: Some(hold),
+        ..TaskTestHooks::default()
+    };
+    let mut fx = PrFx::published_with_agent("give-up-race", with_hooks(hooks)).await;
+    failed_operation(&fx, OperationKind::GitPush, fx.push_target(&sha(2))).await;
+    fx.approvals = fx.fx.approvals();
+    let giving_up = {
+        let (svc, task) = (fx.svc().clone(), fx.task.clone());
+        tokio::spawn(async move { svc.fail_pr(&task).await })
+    };
+    tokio::time::timeout(LONG, reached.notified())
+        .await
+        .expect("the check passed");
+    let target = fx.push_target(&sha(3));
+    let push = running_operation(&fx, OperationKind::GitPush, target, None).await;
+    let op = fx.last_operation();
+    assert!(!giving_up.is_finished());
+    open.add_permits(1);
+    giving_up.await.unwrap().unwrap();
+
+    assert_eq!(fx.state(), TaskState::Failed);
+    let end = push.await.unwrap();
+    assert!(matches!(end, Err(GuardError::OutcomeUnknown)), "{end:?}");
+    let ended = unknown_outcomes(&fx);
+    let [(seq, lost, cause)] = &ended[..] else {
+        panic!("not one unknown outcome: {ended:?}");
+    };
+    assert_eq!((lost.as_str(), cause.as_str()), (op.as_str(), "killed"));
+    let events = fx.task_events(&fx.task);
+    assert!(*seq < task_change_to(&events, "failed").unwrap().seq);
+
+    let refused = fx.svc().retry(&fx.task).await;
+    assert!(
+        matches!(refused, Err(TaskError::Transition(_))),
+        "{refused:?}"
+    );
+    fx.reconciled(&op, ReconcileFinding::NotApplied);
+    fx.svc().retry(&fx.task).await.unwrap();
+    fx.wait_task(&fx.task, TaskState::Running).await;
+    cancelled(&fx).await;
 }
 
 /// While the card of an operation is open the panel stays, with nothing to press.
