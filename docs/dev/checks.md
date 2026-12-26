@@ -1,6 +1,6 @@
 # Local checks (`checks.json`)
 
-> **繁中摘要**：AgentDock 只執行你自己寫在 app data 目錄 `checks.json` 的 check（例如 `cargo test`、`npm test`），**不會**從 repo 或 worktree 讀設定（agent 可以改 worktree 裡的任何檔案）。每個 check 是「絕對路徑的執行檔＋參數陣列」，不經 shell；結果只看 exit code 與 runner 自己的觀察（逾時、取消、執行期間 HEAD 被改）。Windows 上的 `npm` 是 `npm.cmd`，會被拒絕，請改寫成 `node.exe` 加 `npm-cli.js`。從 `v0.1.0-alpha.2` 起可以在「設定 → 檢查」編輯；`cwd` 與 `extra_env` 仍要在這個檔案裡改。
+> **繁中摘要**：AgentDock 只執行你自己寫在 app data 目錄 `checks.json` 的 check（例如 `cargo test`、`npm test`），**不會**從 repo 或 worktree 讀設定（agent 可以改 worktree 裡的任何檔案）。每個 check 是「絕對路徑的執行檔＋參數陣列」，不經 shell；結果只看 exit code 與 runner 自己的觀察（逾時、取消、執行期間 HEAD 被改）。Windows 上的 `npm` 是 `npm.cmd`，會被拒絕，請改寫成 `node.exe` 加 `npm-cli.js`。從 `v0.1.0-alpha.2` 起可以在「設定 → 檢查」編輯；`cwd` 與 `extra_env` 仍要在這個檔案裡改。檢查失敗而退回給 agent 時，會附上這次執行的指令與 `cwd`（先遮蔽），也就是會送到 agent 的模型供應商；遮蔽只是盡力而為，**不要把機密寫進 `args` 或 `cwd`**。
 
 The controlled check runner (P6-1, issue #10) runs only the checks **you** configured. Agent output such as "all tests passed" is never a check result (UX-67).
 
@@ -63,6 +63,16 @@ The controlled check runner (P6-1, issue #10) runs only the checks **you** confi
 | cancelled | you cancelled it |
 
 `errored` does not mean the code is wrong; the UI shows it as BLOCKED, not FAIL.
+
+## What a failed check sends to the agent
+
+When AgentDock sends a task back to the agent because checks failed, the message has, for each failed check: its name, its exit code, the command and the `cwd` of that run, and the end of its log. The command and `cwd` are the ones recorded when the run started, not what `checks.json` says now. They are there because the agent cannot find them in the repository.
+
+- The command is shown as a JSON array on one line, without a shell. Hidden characters are removed, secrets are redacted, and each of the two lines is cut after 4096 characters, so the shown command may differ from the one that ran. After a header name such as `--authorization` or `cookie` the rest of the line is redacted.
+- `extra_env`, the timeout and the environment allow-list are not sent. What the agent gets when it runs the command itself can differ, and is never a check result.
+- **Do not put a secret in `args` or `cwd`.** What is sent to the agent goes to its model provider, and redaction is best effort: it knows common token formats and the credentials in AgentDock's own environment, not a value such as `--password hunter2`.
+
+A CI check has no recorded command, so a task sent back from CI names only the checks and their links.
 
 ## Finding the absolute path
 

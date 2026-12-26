@@ -178,6 +178,8 @@ struct LatestRun {
     external_url: Option<String>,
     exit_code: Option<i64>,
     artifact: Option<ArtifactRef>,
+    command: Option<Vec<String>>,
+    cwd: Option<String>,
 }
 
 /// The latest run of each check name of `origin` started in `(after, before)` (the same "latest
@@ -196,9 +198,10 @@ fn latest_runs(
     let mut stmt = tx
         .sql()
         .prepare(
-            "SELECT name, state, exit_code, artifact_json, external_url FROM checks \
-             WHERE task_id = ?1 AND origin = ?2 AND started_seq > CAST(?3 AS INTEGER) \
-             AND started_seq < CAST(?4 AS INTEGER) ORDER BY started_seq",
+            "SELECT name, state, exit_code, artifact_json, external_url, command_json, cwd \
+             FROM checks WHERE task_id = ?1 AND origin = ?2 \
+             AND started_seq > CAST(?3 AS INTEGER) AND started_seq < CAST(?4 AS INTEGER) \
+             ORDER BY started_seq",
         )
         .map_err(sqlite!())?;
     let bounds = (after.to_string(), before.to_string());
@@ -212,6 +215,8 @@ fn latest_runs(
                     external_url: r.get(4)?,
                     exit_code: r.get(2)?,
                     artifact: artifact.and_then(|a| serde_json::from_str(&a).ok()),
+                    command: recorded_command(r.get(5)?),
+                    cwd: r.get(6)?,
                 },
             ))
         })
@@ -222,6 +227,39 @@ fn latest_runs(
         latest.insert(name, run);
     }
     Ok(latest)
+}
+
+/// The argument vector in a `command_json` column.
+fn recorded_command(json: Option<String>) -> Option<Vec<String>> {
+    json.and_then(|c| serde_json::from_str(&c).ok())
+}
+
+/// What `check.started` recorded of one run.
+struct RecordedRun {
+    name: String,
+    command: Option<Vec<String>>,
+    cwd: Option<String>,
+}
+
+/// The [`RecordedRun`] of each check of the task, by check id.
+fn recorded_runs(tx: &Tx<'_>, task: &TaskId) -> Result<BTreeMap<String, RecordedRun>, TaskError> {
+    let mut stmt = tx
+        .sql()
+        .prepare("SELECT check_id, name, command_json, cwd FROM checks WHERE task_id = ?1")
+        .map_err(sqlite!())?;
+    let rows = stmt
+        .query_map([task.as_str()], |r| {
+            Ok((
+                r.get(0)?,
+                RecordedRun {
+                    name: r.get(1)?,
+                    command: recorded_command(r.get(2)?),
+                    cwd: r.get(3)?,
+                },
+            ))
+        })
+        .map_err(sqlite!())?;
+    rows.collect::<Result<_, _>>().map_err(sqlite!())
 }
 
 /// The names of the checks of `origin` whose **latest** run started in `(after, before)` is
@@ -356,13 +394,15 @@ fn undelivered(tx: &Tx<'_>, task: &TaskId, redactor: &Redactor) -> Result<Undeli
 /// One failed check as the repair prompt names it, its log read from the stored artifact.
 fn failed_check(
     root: &Path,
-    name: String,
+    run: RecordedRun,
     exit_code: Option<i64>,
     artifact: Option<&ArtifactRef>,
 ) -> FailedCheck {
     let read = artifact.and_then(|a| read_log_tail(root, a).ok());
     FailedCheck {
-        name,
+        name: run.name,
+        command: run.command,
+        cwd: run.cwd,
         exit_code,
         truncated: read.as_ref().is_some_and(|(_, cut)| *cut),
         log: read.map(|(bytes, _)| bytes),
@@ -522,9 +562,9 @@ impl TaskService {
     /// §1 "Repair loop": some check of the run `failed`. Under the task lock, in one transaction:
     /// the task must still be in the `verifying` round the run belongs to; the round history
     /// from the events plus this round goes to `stop_reason`; a stop is T25 through
-    /// `phase_exit_locked`, otherwise T22. After the lock is released the repair prompt (the
-    /// redacted last 8 KiB of each failed check's log) goes to the implementation session,
-    /// relaunched first when it is gone.
+    /// `phase_exit_locked`, otherwise T22. After the lock is released the repair prompt (each
+    /// failed check's recorded command and the redacted last 8 KiB of its log) goes to the
+    /// implementation session, relaunched first when it is gone.
     pub(crate) async fn repair(
         &self,
         slot: super::verify::CheckRunSlot,
@@ -618,7 +658,12 @@ impl TaskService {
                 let failed: Vec<_> = runs
                     .into_iter()
                     .map(|(name, run)| {
-                        failed_check(&root, name, run.exit_code, run.artifact.as_ref())
+                        let recorded = RecordedRun {
+                            name,
+                            command: run.command,
+                            cwd: run.cwd,
+                        };
+                        failed_check(&root, recorded, run.exit_code, run.artifact.as_ref())
                     })
                     .collect();
                 prompts::repair_section(&redactor, &failed)
@@ -636,7 +681,8 @@ impl TaskService {
         }
     }
 
-    /// The failed checks of `results` with name, exit code and the tail of their stored log.
+    /// The failed checks of `results` with name, command, cwd, exit code and the tail of their
+    /// stored log.
     async fn failed_checks_of(
         &self,
         task: &TaskId,
@@ -651,20 +697,23 @@ impl TaskService {
         let root = self.inner.deps.artifacts.root().to_path_buf();
         blocking(move || {
             // A store error here must not leave the task in `verifying` with no reason: the
-            // prompt then names the checks by their id (the logs are still read from the run's
-            // artifacts).
-            let rows = store.checks_of(&id).unwrap_or_else(|e| {
+            // prompt then names the checks by their id and leaves the command out (the logs are
+            // still read from the run's artifacts).
+            let mut runs = run_tx(&store, |tx| recorded_runs(tx, &id)).unwrap_or_else(|e| {
                 tracing::warn!(task_id = %id.as_str(), error = %e, "check rows unreadable for a repair prompt");
-                Vec::new()
+                BTreeMap::new()
             });
             Ok(failed
                 .into_iter()
                 .map(|r| {
-                    let name = rows
-                        .iter()
-                        .find(|row| row.id == r.check_id)
-                        .map_or_else(|| r.check_id.as_str().to_owned(), |row| row.name.clone());
-                    failed_check(&root, name, r.exit_code, r.artifact.as_ref())
+                    let run = runs
+                        .remove(r.check_id.as_str())
+                        .unwrap_or_else(|| RecordedRun {
+                            name: r.check_id.as_str().to_owned(),
+                            command: None,
+                            cwd: None,
+                        });
+                    failed_check(&root, run, r.exit_code, r.artifact.as_ref())
                 })
                 .collect())
         })
