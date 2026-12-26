@@ -46,7 +46,7 @@ npm run build
 
 ## 3. Optional smoke run under `xvfb-run`
 
-Only after P1-2 (`src-tauri/`) has merged and `xvfb` is installed:
+Only when `xvfb` is installed:
 
 ```bash
 npm run build
@@ -66,4 +66,4 @@ gh pr checks <PR number> --repo ChiJiun/agentdock          # job list and state
 gh run view <run id> --repo ChiJiun/agentdock --log-failed  # failed step logs
 ```
 
-Jobs on a PR: `changes (frontend)` and `changes (rust)` always run and decide, from the changed paths, which of `check` (frontend), `rust-linux`, `rust-windows` and `cargo-deny` the PR needs (`scripts/ci-changes.mjs`; a docs-only PR skips all four). A job skipped this way is not evidence: a Windows-only item still needs a `rust-windows` run that executed the named test, and any PR touching `crates/**` or `src-tauri/**` runs it. The Tauri debug build and the two-launch smoke step in `rust-windows` are added after P1-2 merges.
+Jobs on a PR: `changes (frontend)` and `changes (rust)` always run and decide, from the changed paths, which of `check` (frontend), `rust-linux`, `rust-windows` and `cargo-deny` the PR needs (`scripts/ci-changes.mjs`; a docs-only PR skips all four). The same workflow also has `powershell-scripts` (Windows; the tests of `scripts/install-agentdock.ps1`), which a PR needs when it changes `scripts/` or `.github/workflows/rust.yml`; an inline step of `rust.yml` decides that, not `scripts/ci-changes.mjs`. A job skipped this way is not evidence: a Windows-only item still needs a `rust-windows` run that executed the named test, and any PR touching `crates/**` or `src-tauri/**` runs it. `rust-windows` does not yet run the Tauri debug build or the two-launch smoke of packet P1-3 §4; only the release workflow launches the installed app.
