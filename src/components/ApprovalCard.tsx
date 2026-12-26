@@ -66,18 +66,22 @@ function useRemaining(expiresAt: string | undefined): number | undefined {
  * The button row is its own element so P4-5a can swap it for one button per agent option
  * (`ApprovalOptions`); host-policy approvals keep these two. Buttons are plain `<button>`s: Tab and
  * Enter/Space work as for any button, and nothing here (or in the card) listens for keys (UX-61).
+ * A locked Approve ({@link ApprovalsView}'s `approveDelayMs`) ignores the click but stays focusable: `disabled`
+ * would drop the focus of a keyboard user to the body.
  */
-function ApprovalActions({ disabled, approveDisabled, describedBy, onDecide }: {
+function ApprovalActions({ disabled, approveDisabled, approveLocked, describedBy, onDecide }: {
   disabled: boolean;
   /** Approve only (a card that cannot show everything, or hid something and was not revealed); Deny stays available. */
   approveDisabled: boolean;
+  approveLocked: boolean;
   /** Ids of the warnings that apply to approving. */
   describedBy: string | undefined;
   onDecide: (d: Decision) => void;
 }) {
   const tr = useT();
   return <div className="approval-actions">
-    <button type="button" className="approval-approve" disabled={disabled || approveDisabled} aria-describedby={describedBy} onClick={() => onDecide('approve')}>{tr('approval.approve')}</button>
+    <button type="button" className="approval-approve" disabled={disabled || approveDisabled} aria-disabled={approveLocked || undefined} aria-describedby={describedBy}
+      onClick={() => { if (!approveLocked) onDecide('approve'); }}>{tr('approval.approve')}</button>
     <button type="button" className="approval-deny" disabled={disabled} onClick={() => onDecide('deny')}>{tr('approval.deny')}</button>
   </div>;
 }
@@ -173,6 +177,8 @@ export interface ApprovalCardProps {
   /** `approval_reveal` for this card. Without it a card that hid something cannot be approved. */
   onReveal?: () => Promise<RevealResult>;
   resolved?: { outcome: Outcome };
+  /** Approve ignores clicks for now; Deny does not. */
+  approveLocked?: boolean;
 }
 
 /**
@@ -194,7 +200,7 @@ export interface ApprovalCardProps {
  * lives in this component's state only and is gone when the card closes. Deny never waits for a
  * reveal.
  */
-export function ApprovalCard({ approval, onResolve, onReveal, resolved }: ApprovalCardProps) {
+export function ApprovalCard({ approval, onResolve, onReveal, resolved, approveLocked = false }: ApprovalCardProps) {
   const tr = useT();
   const remaining = useRemaining(approval.expires_at);
   const [submitting, setSubmitting] = useState(false);
@@ -358,7 +364,7 @@ export function ApprovalCard({ approval, onResolve, onReveal, resolved }: Approv
       {remaining !== undefined && <span>{expired ? tr('approval.expired') : tr('approval.remaining', { time: clock(remaining) })}</span>}
     </p>
     {approval.user_only && <p className="approval-user-only">{tr('approval.userOnly')}</p>}
-    <ApprovalActions disabled={submitting || expired} approveDisabled={incomplete || needsReveal} describedBy={describedBy} onDecide={d => { void decide(d); }}/>
+    <ApprovalActions disabled={submitting || expired} approveDisabled={incomplete || needsReveal} approveLocked={approveLocked} describedBy={describedBy} onDecide={d => { void decide(d); }}/>
   </article>;
 }
 
@@ -375,15 +381,21 @@ export const ANNOUNCE_DELAY_MS = 100;
  * A task's pending approvals (P4-4 §5): polls `approvals_pending` every {@link APPROVALS_POLL_MS}
  * (P8-2 replaces this with event subscription), announces a newly appeared approval once through
  * the assertive region, shows the sticky banner while a card is off screen, and sends each
- * decision with the fingerprint the card showed. Without a task it renders nothing and calls no IPC.
+ * decision with the fingerprint the card showed. Only the newest result line is kept. Without a task it renders
+ * nothing and calls no IPC.
+ *
+ * `approveDelayMs`: every time the set of pending cards changes, no card can be approved for this long. A new card, or
+ * the next one after a decision, can land under a click that was meant for another card, and the fingerprint cannot
+ * tell: it is the one of the card that was hit. Only against a misclick; the permission is the backend's.
  */
-export function ApprovalsView({ taskId, taskName }: { taskId: string | undefined; taskName?: string }) {
+export function ApprovalsView({ taskId, taskName, approveDelayMs = 0 }: { taskId: string | undefined; taskName?: string; approveDelayMs?: number }) {
   const tr = useT();
   const [items, setItems] = useState<ApprovalView[]>([]);
   const [done, setDone] = useState<{ approval: ApprovalView; outcome: Outcome }[]>([]);
   const [notice, setNotice] = useState<Notice>();
   const [announcement, setAnnouncement] = useState('');
   const [offscreen, setOffscreen] = useState<ReadonlySet<string>>(() => new Set());
+  const [unlockedKey, setUnlockedKey] = useState<string>();
   const rootRef = useRef<HTMLElement>(null);
   const seen = useRef<ReadonlySet<string>>(new Set());
   const seq = useRef({ started: 0, applied: 0 });
@@ -447,6 +459,14 @@ export function ApprovalsView({ taskId, taskName }: { taskId: string | undefined
   const doneIds = new Set(done.map(d => d.approval.approval_id));
   const pending = items.filter(a => !doneIds.has(a.approval_id));
   const pendingKey = pending.map(a => a.approval_id).join(',');
+  // Compared while rendering, so the render that moves the cards already locks them.
+  const approveLocked = approveDelayMs > 0 && unlockedKey !== pendingKey;
+  useEffect(() => {
+    setUnlockedKey(undefined);
+    if (approveDelayMs <= 0 || pendingKey === '') return;
+    const timer = setTimeout(() => setUnlockedKey(pendingKey), approveDelayMs);
+    return () => clearTimeout(timer);
+  }, [approveDelayMs, pendingKey]);
 
   // Which pending cards are off screen. Without IntersectionObserver the banner stays visible.
   const observable = typeof IntersectionObserver !== 'undefined';
@@ -511,8 +531,8 @@ export function ApprovalsView({ taskId, taskName }: { taskId: string | undefined
       visible={!observable || offscreen.size > 0}
       onShow={show}/>
     {notice && <p className="approval-notice" role="status">{tr(notice.key, notice.vars)}</p>}
-    {pending.map(a => <ApprovalCard key={a.approval_id} approval={a} onResolve={d => resolve(a, d)}
+    {pending.map(a => <ApprovalCard key={a.approval_id} approval={a} approveLocked={approveLocked} onResolve={d => resolve(a, d)}
       onReveal={() => approvalReveal(taskId, a.approval_id)}/>)}
-    {done.map(d => <ApprovalCard key={d.approval.approval_id} approval={d.approval} resolved={{ outcome: d.outcome }} onResolve={async () => undefined}/>)}
+    {done.slice(-1).map(d => <ApprovalCard key={d.approval.approval_id} approval={d.approval} resolved={{ outcome: d.outcome }} onResolve={async () => undefined}/>)}
   </section>;
 }
