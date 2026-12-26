@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use agentdock_core::payload::check::CheckFinishState;
+use agentdock_core::payload::common::Failure;
 use agentdock_core::payload::operation::{OperationTarget, OutcomeUnknownCause, ReconcileFinding};
 use agentdock_core::payload::task::{AutoResumePolicy, CheckpointWorktree};
 use agentdock_core::payload::{
@@ -1375,10 +1376,16 @@ async fn reconcile_push_after_origin_changed_is_undeterminable() {
     }
 }
 
-/// The user deletes worktrees by hand. After a cancel nothing but the lookup can settle the operation,
-/// so it must not fail for ever; before it, the folder has to come back.
+/// The user deletes worktrees by hand. After a cancel or a failure nothing but the lookup can
+/// settle the operation, so it must not fail for ever; before it, the folder has to come back.
 #[tokio::test(flavor = "multi_thread")]
-async fn reconcile_push_of_a_cancelled_task_without_its_worktree_is_undeterminable() {
+async fn reconcile_push_of_an_ended_task_without_its_worktree_is_undeterminable() {
+    for ended in [TaskState::Cancelled, TaskState::Failed] {
+        ended_without_its_worktree(ended).await;
+    }
+}
+
+async fn ended_without_its_worktree(ended: TaskState) {
     let mut fx = Fx::new("reconcile cancelled").await;
     fx.advance_to_pr().await;
     let svc = fx
@@ -1395,14 +1402,16 @@ async fn reconcile_push_of_a_cancelled_task_without_its_worktree_is_undeterminab
     let r = fx.service().reconcile(&op).await;
     assert!(matches!(r, Err(PublishError::WorktreeNotReady)), "{r:?}");
     std::fs::rename(&away, &fx.plan.path).unwrap();
-    fx.append(
-        ActorKind::User,
-        EventBody::TaskStateChanged(task_change(
-            TaskState::Pr,
-            TaskState::Cancelled,
-            TaskTrigger::UserCancel,
-        )),
-    );
+    let (actor, trigger) = match ended {
+        TaskState::Failed => (ActorKind::Orchestrator, TaskTrigger::OperationFailed),
+        _ => (ActorKind::User, TaskTrigger::UserCancel),
+    };
+    let mut change = task_change(TaskState::Pr, ended, trigger);
+    change.failure = (ended == TaskState::Failed).then(|| Failure {
+        code: "operation_failed".into(),
+        message: None,
+    });
+    fx.append(actor, EventBody::TaskStateChanged(change));
     // Not usable for another reason, with the folder still there: the user can repair that.
     let unknown_project = PublishService::new(
         fx.store.clone(),
@@ -1422,6 +1431,11 @@ async fn reconcile_push_of_a_cancelled_task_without_its_worktree_is_undeterminab
         fx.ops().pop().unwrap().state,
         OperationState::ReconciledUndeterminable
     );
+    if ended == TaskState::Failed {
+        // T47 needs `no_unreconciled_operations`: the task can be retried again.
+        let retry = task_change(ended, TaskState::Queued, TaskTrigger::RetryRequested);
+        fx.append(ActorKind::User, EventBody::TaskStateChanged(retry));
+    }
     assert_replays(&fx.store);
 }
 

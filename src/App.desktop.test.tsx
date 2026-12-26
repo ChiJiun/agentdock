@@ -1171,6 +1171,8 @@ describe('desktop shell (Tauri mode)', () => {
         ['interrupted', outside, ['Resume task', 'Cancel task'], stopped(phase)],
       ]),
       ['cancelled', { ...outside, open_operations: lost.open_operations }, ['Check result']],
+      ...['operation_failed', 'abandoned_by_user'].map((code): (typeof cases)[number] =>
+        ['failed', { ...outside, open_operations: lost.open_operations }, ['Check result'], { failure: { code } }]),
       ['failed', outside, ['Retry task'], { failure: { code: 'operation_failed' } }],
     ];
     let shown: PrCiStatusView = PR_VIEW;
@@ -1993,27 +1995,27 @@ describe('inbox (P8-2)', () => {
     expect(acks()).toEqual([{ target: 'task', task_id: 't8' }]);
   });
 
-  it('a cancelled task whose push has an unknown outcome: its row leads to "Check result", which clears it', async () => {
-    data.tasks = [...data.tasks, task('t7', 'p1', 'cancelled', 'Cancelled while pushing')];
+  for (const [state, extra] of [['cancelled', {}], ['failed', { failure: { code: 'operation_failed' } }]] as const) it(`a ${state} task whose push has an unknown outcome: its row leads to "Check result", which clears it`, async () => {
+    data.tasks = [...data.tasks, { ...task('t7', 'p1', state, 'Ended while pushing'), ...extra }];
     attention = [{ kind: 'needs_reply', reason: 'reconcile_needed', task_id: 't7', ref_id: 'op_1' }];
     let open = [operation('git_push', 'outcome_unknown')];
     const base = tauri.invoke.getMockImplementation()!;
     tauri.invoke.mockImplementation(async (c: string, a?: Record<string, unknown>) => {
-      if (c === 'task_pr_status' && a?.taskId === 't7') return { ...PR_VIEW, task_state: 'cancelled', phase: { kind: 'outside' }, open_operations: open };
+      if (c === 'task_pr_status' && a?.taskId === 't7') return { ...PR_VIEW, task_state: state, phase: { kind: 'outside' }, open_operations: open };
       if (c === 'operation_reconcile') { open = []; attention = []; return { finding: 'not_applied', evidence: 'remote ref = absent' }; }
       return base(c, a);
     });
     const page = await render();
     expect(q(page, '.bell-count')!.textContent).toBe('!1');
     await click(bell(page));
-    await click(rowOf(page, 'Cancelled while pushing'));
+    await click(rowOf(page, 'Ended while pushing'));
     await click(button(page, 'Check result'));
     expect(calls('operation_reconcile').map(c => c[1])).toEqual([{ taskId: 't7', operationId: 'op_1' }]);
     expect(q(page, '.pr-phase-panel')!.textContent).toContain('It did not reach GitHub.');
     expect(q(page, '.bell-count')).toBeNull();
     expect(bell(page).getAttribute('aria-label')).toBe(EMPTY_BELL);
     await click(bell(page));
-    expect(rowOf(page, 'Cancelled while pushing')).toBeUndefined();
+    expect(rowOf(page, 'Ended while pushing')).toBeUndefined();
   });
 
   it('ack_called_once_when_focused_and_rendered', async () => {

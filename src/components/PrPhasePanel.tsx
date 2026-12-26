@@ -123,7 +123,7 @@ function Panel({ task, works, onChanged }: PanelProps): ReactElement | null {
 
   const start = (button: HTMLElement, command: Parameters<typeof startPrCommand>[2], action: () => Promise<PrOutcome | undefined>) => {
     pressed.current = button;
-    // After a restart a cancelled task is not in `works` yet.
+    // After a restart a cancelled or failed task is not in `works` yet.
     if (!works.has(id)) works.set(id, { state: task.state });
     startPrCommand(works, id, command, action, onChanged);
     redraw();
@@ -254,7 +254,7 @@ function Panel({ task, works, onChanged }: PanelProps): ReactElement | null {
 
 /**
  * Push, pull request and CI of the selected task (P8-4 step 5), the pull request of a completed one, and the operations of
- * a cancelled one whose outcome is unknown. Mounted only while `showsPrPanel`, between the task header and the
+ * a cancelled or failed one whose outcome is unknown. Mounted only while `showsPrPanel`, between the task header and the
  * conversation; it stays mounted during `awaiting_approval`, where a push waits for the approval card below.
  */
 export function PrPhasePanel(props: PanelProps) {

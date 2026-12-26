@@ -804,6 +804,18 @@ describe('PolicySettings saves (P4-7 PR 5b)', () => {
       expect(button('Try again')).toBeUndefined();
     });
 
+    it('the dialog of another switch does not start with the failure of the last save', async () => {
+      await mountSaving(uiOn(allAsk(), 'command'), { reply: refuse('policy_changed_on_disk') });
+      await click(sw('command'));
+      expect(alerts()).toHaveLength(1);
+      await click(sw('read_only'));
+      expect(dialog()).not.toBeNull();
+      expect(alerts()).toHaveLength(0);
+      expect(inDialog('Allow').disabled).toBe(false);
+      await click(inDialog('Cancel'));
+      expect(alerts(), 'nor does it come back').toHaveLength(0);
+    });
+
     it('a rejection that is not an IPC code, or an answer of the wrong shape, shows the generic error', async () => {
       const generic = 'Could not save. Reload to see the current rules.';
       for (const reply of [() => Promise.reject(new Error('boom')), refuse('not_a_policy_code'), () => Promise.resolve({ file_state: 'loaded' })] as Reply[]) {
