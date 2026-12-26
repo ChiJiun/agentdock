@@ -31,7 +31,7 @@ use agentdock_orchestrator::{
     ApprovalService, NewTask, SessionConfig, SystemClock, TaskError, TaskTestHooks, DEFAULT_ACP_TTL,
 };
 use common::{
-    all_events, assert_replays, force_kill_image, image_running, migrate_own_db, path_dirs, ADAPTER,
+    all_events, assert_replays, force_kill_image, image_running, migrate_own_db, ADAPTER,
 };
 use tokio::sync::Notify;
 
@@ -648,7 +648,7 @@ async fn symlink_failure_code_reaches_the_task() {
     );
     fx.git = Git::discover(
         Some(&script),
-        &path_dirs(),
+        &common::path_dirs(),
         fx.app_data.join("empty hooks"),
         fx.redactor.clone(),
     )
